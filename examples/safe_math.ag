@@ -1,0 +1,72 @@
+// Aegis Showcase: Fusing Blood Ergonomics + Rattle Formal Proofs + AI-Native Guardrails
+
+// 1. Blood-style refinement type (statically checked on literals & fed to L2/L3 solver)
+type Month = i64 where self >= 1 && self <= 12
+
+// 2. Contracted Rust/C FFI Seam (explicitly tracked in trust.json)
+extern "rust" fn external_crc32(data: [i64]) -> i64
+    needs {}
+
+// 3. Rattle-style L3 verified contract with zero runtime overhead
+#[verified]
+fn clamp(x: i64, lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+    ensures  { result >= lo && result <= hi }
+    ensures  { (x < lo ==> result == lo) && (x > hi ==> result == hi) }
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+// 4. Rattle-style compile-time bounds-check elision (`buf[idx]` emits zero-check native code)
+#[verified_binary]
+fn safe_at(buf: [i64], idx: i64) -> i64
+    requires { idx >= 0 && idx < len(buf) }
+{
+    return buf[idx]
+}
+
+// 5. Blood-style lifetime-free borrowed view (no `'a` annotations required)
+fn longer(x: str, y: str) -> view str {
+    if len(x) >= len(y) {
+        return view x
+    } else {
+        return view y
+    }
+}
+
+// 6. Refinement-typed caller
+fn next_quarter_start(m: Month) -> i64
+    ensures { result >= 1 && result <= 12 }
+{
+    if m <= 3 { return 4 }
+    if m <= 6 { return 7 }
+    if m <= 9 { return 10 }
+    return 1
+}
+
+// 7. Blood-style built-in BFS state-space model checking
+model Airlock {
+    state {
+        inner: bool = false,
+        outer: bool = false,
+    }
+    action open_inner when { !outer } {
+        inner = true
+    }
+    action close_inner {
+        inner = false
+    }
+    action open_outer when { !inner } {
+        outer = true
+    }
+    action close_outer {
+        outer = false
+    }
+    invariant { !(inner && outer) }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "aegis"
+version = "0.1.0"
+edition = "2024"
+description = "Aegis: An AI-native systems programming language fusing Blood ergonomics with Rattle formal contracts, deterministic effect simulation, and an MCP compiler oracle."
+
+[[bin]]
+name = "aegis"
+path = "src/main.rs"
+
+[lib]
+name = "aegis"
+path = "src/lib.rs"
+
+# Zero external dependencies: instant offline bootstrap, minimal TCB.
+[dependencies]

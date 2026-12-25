@@ -1,0 +1,35 @@
+name: Aegis CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run integration & unit tests
+        run: cargo test -- --nocapture
+
+      - name: Verify showcase under --impl-only spec lock
+        run: cargo run --quiet -- check examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --json
+
+      - name: Run anti-gaming spec mutation audit
+        run: cargo run --quiet -- audit-spec examples/weak_spec.ag
+
+      - name: Run deterministic effect simulation
+        run: cargo run --quiet -- sim examples/consensus_sim.ag --fn run_round --seeds 50 --fault-drop 0.25
+
+      - name: Lower to Rust, emit trust.json + SMT-LIB2, and compile with rustc
+        run: |
+          cargo run --quiet -- build examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --out target/aegis_out --emit-smt
+          rustc --crate-type lib target/aegis_out/generated.rs -o target/aegis_out/libaegis_gen.rlib
+          cat target/aegis_out/trust.json

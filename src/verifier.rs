@@ -1,0 +1,1187 @@
+use crate::ast::*;
+use crate::checker::{eval_expr_pure, CheckSummary, EvalVal};
+use crate::kernel::{
+    diff_logic_entails, verify_certificate, KernelVerdict, ProofCertificate, ProofObligation,
+    ProofTerm,
+};
+use crate::span::{Diagnostic, Span};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone)]
+pub struct VerifyReport {
+    pub diagnostics: Vec<Diagnostic>,
+    pub certificates: Vec<ProofCertificate>,
+    pub kernel_verdicts: Vec<KernelVerdict>,
+    pub elided_bounds_sites: BTreeSet<(String, usize, usize)>, // (fn_name, line, col)
+    pub total_axioms: usize,
+    pub fn_hashes: BTreeMap<String, String>,
+    pub smt2_obligations: BTreeMap<String, String>,
+}
+
+/// Enforce locked `.spec.ag` contracts against implementation (`--impl-only` anti-gaming guard).
+pub fn enforce_spec_lock(
+    impl_prog: &Program,
+    spec_prog: &Program,
+    impl_only: bool,
+) -> Vec<Diagnostic> {
+    let mut diags = Vec::new();
+    let mut impl_fns: BTreeMap<String, &Function> = BTreeMap::new();
+    for item in &impl_prog.items {
+        if let Item::Function(f) = item {
+            impl_fns.insert(f.name.clone(), f);
+        }
+    }
+
+    for item in &spec_prog.items {
+        if let Item::SpecFn(spec) = item {
+            let Some(f) = impl_fns.get(&spec.name) else {
+                diags.push(
+                    Diagnostic::error(
+                        "E_SPEC_MISSING_IMPL",
+                        "spec-lock",
+                        spec.span,
+                        format!("locked spec function '{}' has no implementation", spec.name),
+                    )
+                    .with_fn(&spec.name),
+                );
+                continue;
+            };
+
+            // Parameter signature match
+            let params_match = f.params.len() == spec.params.len()
+                && f.params
+                    .iter()
+                    .zip(spec.params.iter())
+                    .all(|(a, b)| a.mode == b.mode && a.name == b.name && a.ty == b.ty);
+            if !params_match || f.ret_ty != spec.ret_ty {
+                diags.push(
+                    Diagnostic::error(
+                        "E_SPEC_SIG_MISMATCH",
+                        "spec-lock",
+                        f.span,
+                        format!(
+                            "implementation '{}' signature does not match locked spec",
+                            spec.name
+                        ),
+                    )
+                    .with_fn(&spec.name),
+                );
+            }
+
+            // Anti-escalation: implementation cannot request effects beyond locked spec
+            for eff in &f.effects {
+                if !spec.effects.contains(eff) {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_SPEC_EFFECT_ESCALATION",
+                            "spec-lock",
+                            f.span,
+                            format!(
+                                "implementation '{}' requests undeclared effect '{}' forbidden by locked spec",
+                                spec.name, eff
+                            ),
+                        )
+                        .with_fn(&spec.name),
+                    );
+                }
+            }
+
+            // Anti-tampering: if impl re-states contracts in impl-only mode, they must match spec exactly
+            if impl_only {
+                let spec_hash = canonical_spec_hash(
+                    &spec.name,
+                    &spec.params,
+                    &spec.ret_ty,
+                    &spec.effects,
+                    &spec.requires,
+                    &spec.ensures,
+                );
+                let impl_hash = canonical_spec_hash(
+                    &f.name,
+                    &f.params,
+                    &f.ret_ty,
+                    &f.effects,
+                    &f.requires,
+                    &f.ensures,
+                );
+                if (!f.requires.is_empty() || !f.ensures.is_empty()) && spec_hash != impl_hash {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_SPEC_CONTRACT_TAMPERED",
+                            "spec-lock",
+                            f.span,
+                            format!(
+                                "implementation '{}' modified locked requires/ensures contracts in --impl-only mode",
+                                spec.name
+                            ),
+                        )
+                        .with_fn(&spec.name)
+                        .with_hint("coder agents cannot alter contracts; satisfy the locked .spec.ag verbatim"),
+                    );
+                }
+                if contains_assume(&f.body) {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_AXIOM_FORBIDDEN",
+                            "spec-lock",
+                            f.span,
+                            format!(
+                                "implementation '{}' contains `assume` axiom which is forbidden in --impl-only mode",
+                                spec.name
+                            ),
+                        )
+                        .with_fn(&spec.name),
+                    );
+                }
+            }
+        }
+    }
+    diags
+}
+
+fn contains_assume(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Assume { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if contains_assume(then_body) || contains_assume(else_body) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if contains_assume(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Attach locked spec contracts onto matching implementation functions before verification.
+pub fn merge_specs_into_program(prog: &Program, spec_prog: Option<&Program>) -> Program {
+    let mut merged = prog.clone();
+    let Some(sp) = spec_prog else {
+        return merged;
+    };
+    let mut specs: BTreeMap<String, &SpecFn> = BTreeMap::new();
+    for item in &sp.items {
+        if let Item::SpecFn(sf) = item {
+            specs.insert(sf.name.clone(), sf);
+        }
+    }
+    for item in &mut merged.items {
+        if let Item::Function(f) = item {
+            if let Some(sf) = specs.get(&f.name) {
+                if f.requires.is_empty() {
+                    f.requires = sf.requires.clone();
+                }
+                if f.ensures.is_empty() {
+                    f.ensures = sf.ensures.clone();
+                }
+                if sf.tier > f.tier {
+                    f.tier = sf.tier;
+                }
+            }
+        }
+    }
+    merged
+}
+
+pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
+    let mut diagnostics = Vec::new();
+    let mut certificates = Vec::new();
+    let mut kernel_verdicts = Vec::new();
+    let mut elided_bounds_sites = BTreeSet::new();
+    let mut total_axioms = 0usize;
+    let mut fn_hashes = BTreeMap::new();
+    let mut smt2_obligations = BTreeMap::new();
+
+    for item in &prog.items {
+        if let Item::Function(f) = item {
+            let hash = canonical_fn_body_hash(f);
+            fn_hashes.insert(f.name.clone(), hash.clone());
+
+            let needs_verify = f.tier >= VerifyTier::L2Contract
+                || !f.requires.is_empty()
+                || !f.ensures.is_empty()
+                || has_assertions_or_indexing(&f.body);
+
+            if !needs_verify {
+                continue;
+            }
+
+            let res = verify_function(f, &l0_l1.refinements, &hash);
+            total_axioms += res.axioms_used;
+            diagnostics.extend(res.diagnostics);
+            for site in res.elided_sites {
+                elided_bounds_sites.insert((f.name.clone(), site.0, site.1));
+            }
+            smt2_obligations.insert(f.name.clone(), res.smt2);
+
+            if let Some(cert) = res.certificate {
+                let verdict = verify_certificate(&cert);
+                if !verdict.valid {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "E_KERNEL_REJECTED",
+                            "L3",
+                            f.span,
+                            format!(
+                                "independent proof kernel rejected certificate for '{}': {}",
+                                f.name,
+                                verdict.failed_obligation.clone().unwrap_or_default()
+                            ),
+                        )
+                        .with_fn(&f.name),
+                    );
+                }
+                kernel_verdicts.push(verdict);
+                certificates.push(cert);
+            }
+        }
+    }
+
+    VerifyReport {
+        diagnostics,
+        certificates,
+        kernel_verdicts,
+        elided_bounds_sites,
+        total_axioms,
+        fn_hashes,
+        smt2_obligations,
+    }
+}
+
+fn has_assertions_or_indexing(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Assert { .. } | Stmt::Assume { .. } => return true,
+            Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
+                if expr_has_index_or_div(value) {
+                    return true;
+                }
+            }
+            Stmt::Return { value: Some(v), .. } => {
+                if expr_has_index_or_div(v) {
+                    return true;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_has_index_or_div(cond)
+                    || has_assertions_or_indexing(then_body)
+                    || has_assertions_or_indexing(else_body)
+                {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                if expr_has_index_or_div(cond) || has_assertions_or_indexing(body) {
+                    return true;
+                }
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                if expr_has_index_or_div(expr) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expr_has_index_or_div(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Index { .. } => true,
+        ExprKind::Binary {
+            op: BinOp::Div | BinOp::Mod,
+            ..
+        } => true,
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_index_or_div(left) || expr_has_index_or_div(right)
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Old(expr) | ExprKind::View(expr) => {
+            expr_has_index_or_div(expr)
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_has_index_or_div(cond)
+                || expr_has_index_or_div(then_expr)
+                || expr_has_index_or_div(else_expr)
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SymPath {
+    conds: Vec<Expr>,
+    env: BTreeMap<String, Expr>,
+    ret: Option<Expr>,
+    checks: Vec<SafetyCheck>,
+    axioms: usize,
+}
+
+#[derive(Debug, Clone)]
+enum SafetyCheck {
+    Assert(Expr, Span),
+    Bounds { base: Expr, index: Expr, span: Span },
+    DivByZero { divisor: Expr, span: Span },
+}
+
+struct FnVerifyResult {
+    diagnostics: Vec<Diagnostic>,
+    certificate: Option<ProofCertificate>,
+    elided_sites: Vec<(usize, usize)>,
+    axioms_used: usize,
+    smt2: String,
+}
+
+fn verify_function(
+    f: &Function,
+    refinements: &BTreeMap<String, TypeAlias>,
+    semantic_hash: &str,
+) -> FnVerifyResult {
+    let mut diags = Vec::new();
+    let mut obligations = Vec::new();
+    let mut elided_sites = Vec::new();
+
+    // Base preconditions from `requires` + parameter refinements + u64 non-negativity
+    let mut base_assumptions = f.requires.clone();
+    let mut init_env = BTreeMap::new();
+    for p in &f.params {
+        init_env.insert(
+            p.name.clone(),
+            Expr {
+                kind: ExprKind::Var(p.name.clone()),
+                span: p.span,
+            },
+        );
+        if p.ty == TypeExpr::UInt {
+            base_assumptions.push(make_bin(
+                BinOp::Ge,
+                make_var(&p.name, p.span),
+                make_int(0, p.span),
+                p.span,
+            ));
+        }
+        if let TypeExpr::Named(tname) = &p.ty {
+            if let Some(ta) = refinements.get(tname) {
+                if let Some(ref pred) = ta.refinement {
+                    let mut subst = BTreeMap::new();
+                    subst.insert("self".to_string(), make_var(&p.name, p.span));
+                    base_assumptions.push(substitute_expr(pred, &subst));
+                }
+            }
+        }
+        // Slice length is always >= 0
+        if matches!(p.ty, TypeExpr::Slice(_)) {
+            let len_call = make_len_call(&p.name, p.span);
+            base_assumptions.push(make_bin(BinOp::Ge, len_call, make_int(0, p.span), p.span));
+        }
+    }
+
+    let init_path = SymPath {
+        conds: base_assumptions.clone(),
+        env: init_env,
+        ret: None,
+        checks: Vec::new(),
+        axioms: 0,
+    };
+
+    let paths = sym_exec_block(&f.body, vec![init_path]);
+    let mut axioms_used = 0usize;
+    let mut ob_counter = 0usize;
+    let mut all_proved = true;
+    let mut smt2_lines = Vec::new();
+    smt2_lines.push(format!("; SMT-LIB2 Proof Obligations for function `{}`", f.name));
+    smt2_lines.push("(set-logic QF_LIA)".into());
+    for p in &f.params {
+        match p.ty {
+            TypeExpr::Bool => smt2_lines.push(format!("(declare-const {} Bool)", p.name)),
+            TypeExpr::Slice(_) => smt2_lines.push(format!("(declare-const len_{} Int)", p.name)),
+            _ => smt2_lines.push(format!("(declare-const {} Int)", p.name)),
+        }
+    }
+
+    for (pi, path) in paths.iter().enumerate() {
+        axioms_used = axioms_used.max(path.axioms);
+
+        // 1. Check in-body assertions, bounds checks, and div-by-zero
+        for chk in &path.checks {
+            match chk {
+                SafetyCheck::Assert(cond, span) => {
+                    ob_counter += 1;
+                    let ob_id = format!("{}::assert#{}", f.name, ob_counter);
+                    smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, cond));
+                    match prove_goal(&path.conds, cond) {
+                        Some(term) => obligations.push(ProofObligation {
+                            id: ob_id,
+                            assumptions: path.conds.clone(),
+                            goal: cond.clone(),
+                            term,
+                        }),
+                        None => {
+                            all_proved = false;
+                            let ce = find_counterexample(&f.params, &path.conds, cond);
+                            let mut d = Diagnostic::error(
+                                "E_ASSERT_UNPROVEN",
+                                f.tier.as_str(),
+                                *span,
+                                format!("assertion `{}` could not be proven", cond.pretty()),
+                            )
+                            .with_fn(&f.name);
+                            if let Some(c) = ce {
+                                d = d.with_counterexample(c);
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+                SafetyCheck::Bounds { base, index, span } => {
+                    ob_counter += 1;
+                    let ob_id = format!("{}::bounds#{}", f.name, ob_counter);
+                    let len_expr = Expr {
+                        kind: ExprKind::Call {
+                            callee: "len".into(),
+                            args: vec![CallArg {
+                                mode: ParamMode::Borrow,
+                                expr: base.clone(),
+                            }],
+                        },
+                        span: *span,
+                    };
+                    let ge0 = make_bin(BinOp::Ge, index.clone(), make_int(0, *span), *span);
+                    let lt_len = make_bin(BinOp::Lt, index.clone(), len_expr, *span);
+                    let goal = make_bin(BinOp::And, ge0, lt_len, *span);
+                    smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, &goal));
+                    match prove_goal(&path.conds, &goal) {
+                        Some(term) => {
+                            elided_sites.push((span.line, span.col));
+                            obligations.push(ProofObligation {
+                                id: ob_id,
+                                assumptions: path.conds.clone(),
+                                goal,
+                                term,
+                            });
+                        }
+                        None => {
+                            all_proved = false;
+                            let ce = find_counterexample(&f.params, &path.conds, &goal);
+                            let mut d = Diagnostic::error(
+                                "E_BOUNDS_UNPROVEN",
+                                f.tier.as_str(),
+                                *span,
+                                format!(
+                                    "cannot prove index `{}` is within bounds of `{}` (required for zero-check access)",
+                                    index.pretty(),
+                                    base.pretty()
+                                ),
+                            )
+                            .with_fn(&f.name)
+                            .with_hint(format!(
+                                "add `requires {{ {} >= 0 && {} < len({}) }}` or guard with an `if` branch",
+                                index.pretty(),
+                                index.pretty(),
+                                base.pretty()
+                            ));
+                            if let Some(c) = ce {
+                                d = d.with_counterexample(c);
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+                SafetyCheck::DivByZero { divisor, span } => {
+                    ob_counter += 1;
+                    let ob_id = format!("{}::div#{}", f.name, ob_counter);
+                    let goal = make_bin(BinOp::Ne, divisor.clone(), make_int(0, *span), *span);
+                    smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, &goal));
+                    match prove_goal(&path.conds, &goal) {
+                        Some(term) => obligations.push(ProofObligation {
+                            id: ob_id,
+                            assumptions: path.conds.clone(),
+                            goal,
+                            term,
+                        }),
+                        None => {
+                            all_proved = false;
+                            let ce = find_counterexample(&f.params, &path.conds, &goal);
+                            let mut d = Diagnostic::error(
+                                "E_DIV_BY_ZERO",
+                                f.tier.as_str(),
+                                *span,
+                                format!(
+                                    "divisor `{}` may be zero",
+                                    divisor.pretty()
+                                ),
+                            )
+                            .with_fn(&f.name)
+                            .with_hint(format!("add `requires {{ {} != 0 }}`", divisor.pretty()));
+                            if let Some(c) = ce {
+                                d = d.with_counterexample(c);
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Check postconditions (`ensures`)
+        if !f.ensures.is_empty() {
+            let mut post_subst = path.env.clone();
+            if let Some(ref ret) = path.ret {
+                post_subst.insert("result".into(), ret.clone());
+            }
+            for (ei, ens) in f.ensures.iter().enumerate() {
+                let goal = substitute_postcondition(ens, &post_subst, &f.params);
+                ob_counter += 1;
+                let ob_id = format!("{}::ensures#{}[path{}]", f.name, ei + 1, pi);
+                smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, &goal));
+
+                match prove_goal(&path.conds, &goal) {
+                    Some(term) => {
+                        obligations.push(ProofObligation {
+                            id: ob_id,
+                            assumptions: path.conds.clone(),
+                            goal,
+                            term,
+                        });
+                    }
+                    None => {
+                        all_proved = false;
+                        let ce = find_counterexample(&f.params, &path.conds, &goal);
+                        let mut d = Diagnostic::error(
+                            "E_POSTCONDITION_FAILED",
+                            f.tier.as_str(),
+                            ens.span,
+                            format!(
+                                "postcondition `{}` failed on path #{} (computed goal: `{}`)",
+                                ens.pretty(),
+                                pi + 1,
+                                goal.pretty()
+                            ),
+                        )
+                        .with_fn(&f.name);
+                        if let Some(c) = ce {
+                            d = d.with_counterexample(c);
+                        }
+                        diags.push(d);
+                    }
+                }
+            }
+        }
+    }
+
+    let certificate = if all_proved && !obligations.is_empty() {
+        Some(ProofCertificate {
+            fn_name: f.name.clone(),
+            semantic_hash: semantic_hash.to_string(),
+            tier: f.tier.as_str().to_string(),
+            axioms_used,
+            elided_bounds_checks: elided_sites.len(),
+            obligations,
+        })
+    } else {
+        None
+    };
+
+    FnVerifyResult {
+        diagnostics: diags,
+        certificate,
+        elided_sites,
+        axioms_used,
+        smt2: smt2_lines.join("\n"),
+    }
+}
+
+fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
+    for stmt in stmts {
+        let mut next_paths = Vec::new();
+        for mut path in paths {
+            if path.ret.is_some() {
+                next_paths.push(path);
+                continue;
+            }
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    let sym_val = substitute_expr(value, &path.env);
+                    collect_expr_checks(&sym_val, &mut path.checks);
+                    path.env.insert(name.clone(), sym_val);
+                    next_paths.push(path);
+                }
+                Stmt::Assign { target, value, .. } => {
+                    let sym_val = substitute_expr(value, &path.env);
+                    collect_expr_checks(&sym_val, &mut path.checks);
+                    path.env.insert(target.clone(), sym_val);
+                    next_paths.push(path);
+                }
+                Stmt::Assert { cond, span } => {
+                    let sym_cond = substitute_expr(cond, &path.env);
+                    path.checks.push(SafetyCheck::Assert(sym_cond.clone(), *span));
+                    path.conds.push(sym_cond);
+                    next_paths.push(path);
+                }
+                Stmt::Assume { cond, .. } => {
+                    let sym_cond = substitute_expr(cond, &path.env);
+                    path.conds.push(sym_cond);
+                    path.axioms += 1;
+                    next_paths.push(path);
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        let sym_v = substitute_expr(v, &path.env);
+                        collect_expr_checks(&sym_v, &mut path.checks);
+                        path.ret = Some(sym_v);
+                    }
+                    next_paths.push(path);
+                }
+                Stmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let sym_cond = substitute_expr(cond, &path.env);
+                    collect_expr_checks(&sym_cond, &mut path.checks);
+
+                    let mut then_path = path.clone();
+                    then_path.conds.push(sym_cond.clone());
+                    let then_out = sym_exec_block(then_body, vec![then_path]);
+
+                    let mut else_path = path;
+                    else_path.conds.push(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Not,
+                            expr: Box::new(sym_cond),
+                        },
+                        span: cond.span,
+                    });
+                    let else_out = sym_exec_block(else_body, vec![else_path]);
+
+                    next_paths.extend(then_out);
+                    next_paths.extend(else_out);
+                }
+                Stmt::While {
+                    cond,
+                    invariant,
+                    body,
+                    span,
+                } => {
+                    let sym_cond = substitute_expr(cond, &path.env);
+                    if let Some(inv) = invariant {
+                        let sym_inv = substitute_expr(inv, &path.env);
+                        path.checks.push(SafetyCheck::Assert(sym_inv.clone(), *span));
+                        path.conds.push(sym_inv);
+                    }
+                    // Single-step symbolic check of loop body under invariant + cond
+                    let mut body_path = path.clone();
+                    body_path.conds.push(sym_cond.clone());
+                    let body_done = sym_exec_block(body, vec![body_path]);
+                    for bp in body_done {
+                        path.checks.extend(bp.checks);
+                    }
+                    // Exit path: loop condition is false
+                    path.conds.push(Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Not,
+                            expr: Box::new(sym_cond),
+                        },
+                        span: *span,
+                    });
+                    next_paths.push(path);
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    let sym_e = substitute_expr(expr, &path.env);
+                    collect_expr_checks(&sym_e, &mut path.checks);
+                    // Trailing expression acts as implicit return value if last in block
+                    path.ret = Some(sym_e);
+                    next_paths.push(path);
+                }
+            }
+        }
+        paths = next_paths;
+    }
+    paths
+}
+
+fn collect_expr_checks(expr: &Expr, checks: &mut Vec<SafetyCheck>) {
+    match &expr.kind {
+        ExprKind::Index { base, index } => {
+            collect_expr_checks(base, checks);
+            collect_expr_checks(index, checks);
+            checks.push(SafetyCheck::Bounds {
+                base: (**base).clone(),
+                index: (**index).clone(),
+                span: expr.span,
+            });
+        }
+        ExprKind::Binary { op, left, right } => {
+            collect_expr_checks(left, checks);
+            collect_expr_checks(right, checks);
+            if matches!(op, BinOp::Div | BinOp::Mod) {
+                checks.push(SafetyCheck::DivByZero {
+                    divisor: (**right).clone(),
+                    span: expr.span,
+                });
+            }
+        }
+        ExprKind::Unary { expr: inner, .. } | ExprKind::View(inner) | ExprKind::Old(inner) => {
+            collect_expr_checks(inner, checks);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_checks(cond, checks);
+            collect_expr_checks(then_expr, checks);
+            collect_expr_checks(else_expr, checks);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                collect_expr_checks(&a.expr, checks);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Construct a kernel-verifiable `ProofTerm` for `assumptions |- goal`.
+pub fn prove_goal(assumptions: &[Expr], goal: &Expr) -> Option<ProofTerm> {
+    if assumptions.iter().any(|a| a.pretty() == goal.pretty()) {
+        return Some(ProofTerm::ByAssumption);
+    }
+    match &goal.kind {
+        ExprKind::BoolLit(true) => return Some(ProofTerm::ByReflOrConst),
+        ExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            let pl = prove_goal(assumptions, left)?;
+            let pr = prove_goal(assumptions, right)?;
+            return Some(ProofTerm::ByConjIntro(Box::new(pl), Box::new(pr)));
+        }
+        ExprKind::Binary {
+            op: BinOp::Implies,
+            left,
+            right,
+        } => {
+            let mut ext = assumptions.to_vec();
+            ext.push((**left).clone());
+            let sub = prove_goal(&ext, right)?;
+            return Some(ProofTerm::ByImpliesIntro(Box::new(sub)));
+        }
+        ExprKind::Binary {
+            op: BinOp::Or,
+            left,
+            right,
+        } => {
+            if let Some(pl) = prove_goal(assumptions, left) {
+                return Some(ProofTerm::ByDisjLeft(Box::new(pl)));
+            }
+            if let Some(pr) = prove_goal(assumptions, right) {
+                return Some(ProofTerm::ByDisjRight(Box::new(pr)));
+            }
+            if diff_logic_entails(assumptions, goal) {
+                return Some(ProofTerm::ByLinearDiffLogic);
+            }
+            return None;
+        }
+        _ => {}
+    }
+    if diff_logic_entails(assumptions, goal) {
+        return Some(ProofTerm::ByLinearDiffLogic);
+    }
+    None
+}
+
+/// Systematic boundary + grid search to produce a **minimal concrete counterexample**
+/// when an L2/L3 obligation fails.
+pub fn find_counterexample(
+    params: &[Param],
+    assumptions: &[Expr],
+    goal: &Expr,
+) -> Option<BTreeMap<String, String>> {
+    let mut vars: Vec<(String, bool)> = Vec::new(); // (name, is_bool)
+    let mut seen = BTreeSet::new();
+    for p in params {
+        match p.ty {
+            TypeExpr::Bool => {
+                if seen.insert(p.name.clone()) {
+                    vars.push((p.name.clone(), true));
+                }
+            }
+            TypeExpr::Slice(_) => {
+                let ln = format!("len_{}", p.name);
+                if seen.insert(ln.clone()) {
+                    vars.push((ln, false));
+                }
+            }
+            _ => {
+                if seen.insert(p.name.clone()) {
+                    vars.push((p.name.clone(), false));
+                }
+            }
+        }
+    }
+
+    // Collect candidate boundary integers from assumptions & goal
+    let mut cands: BTreeSet<i64> = [-2, -1, 0, 1, 2, 5, 10, 13].into_iter().collect();
+    for a in assumptions {
+        collect_consts(a, &mut cands);
+    }
+    collect_consts(goal, &mut cands);
+    let int_pool: Vec<i64> = cands.into_iter().take(12).collect();
+
+    if vars.is_empty() {
+        let env = BTreeMap::new();
+        if eval_bool_with_len(goal, &env) == Some(false) {
+            return Some(BTreeMap::new());
+        }
+        return None;
+    }
+
+    // Recursive small-grid search (capped to keep response sub-millisecond)
+    let mut budget = 4000usize;
+    let mut current = BTreeMap::new();
+    search_ce(
+        0,
+        &vars,
+        &int_pool,
+        assumptions,
+        goal,
+        &mut current,
+        &mut budget,
+    )
+}
+
+fn search_ce(
+    idx: usize,
+    vars: &[(String, bool)],
+    int_pool: &[i64],
+    assumptions: &[Expr],
+    goal: &Expr,
+    env: &mut BTreeMap<String, EvalVal>,
+    budget: &mut usize,
+) -> Option<BTreeMap<String, String>> {
+    if *budget == 0 {
+        return None;
+    }
+    if idx == vars.len() {
+        *budget -= 1;
+        for a in assumptions {
+            if eval_bool_with_len(a, env) != Some(true) {
+                return None;
+            }
+        }
+        if eval_bool_with_len(goal, env) == Some(false) {
+            let mut ce = BTreeMap::new();
+            for (k, v) in env.iter() {
+                ce.insert(k.clone(), v.to_string());
+            }
+            return Some(ce);
+        }
+        return None;
+    }
+
+    let (ref name, is_bool) = vars[idx];
+    if is_bool {
+        for b in [false, true] {
+            env.insert(name.clone(), EvalVal::Bool(b));
+            if let Some(found) = search_ce(idx + 1, vars, int_pool, assumptions, goal, env, budget)
+            {
+                return Some(found);
+            }
+        }
+    } else {
+        for &v in int_pool {
+            env.insert(name.clone(), EvalVal::Int(v));
+            if let Some(found) = search_ce(idx + 1, vars, int_pool, assumptions, goal, env, budget)
+            {
+                return Some(found);
+            }
+        }
+    }
+    env.remove(name);
+    None
+}
+
+fn eval_bool_with_len(expr: &Expr, env: &BTreeMap<String, EvalVal>) -> Option<bool> {
+    let rewritten = rewrite_len_calls(expr);
+    match eval_expr_pure(&rewritten, env)? {
+        EvalVal::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+fn rewrite_len_calls(e: &Expr) -> Expr {
+    match &e.kind {
+        ExprKind::Call { callee, args } if callee == "len" && args.len() == 1 => {
+            if let ExprKind::Var(ref v) = args[0].expr.kind {
+                return Expr {
+                    kind: ExprKind::Var(format!("len_{}", v)),
+                    span: e.span,
+                };
+            }
+            e.clone()
+        }
+        ExprKind::Unary { op, expr } => Expr {
+            kind: ExprKind::Unary {
+                op: *op,
+                expr: Box::new(rewrite_len_calls(expr)),
+            },
+            span: e.span,
+        },
+        ExprKind::Binary { op, left, right } => Expr {
+            kind: ExprKind::Binary {
+                op: *op,
+                left: Box::new(rewrite_len_calls(left)),
+                right: Box::new(rewrite_len_calls(right)),
+            },
+            span: e.span,
+        },
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr {
+            kind: ExprKind::IfExpr {
+                cond: Box::new(rewrite_len_calls(cond)),
+                then_expr: Box::new(rewrite_len_calls(then_expr)),
+                else_expr: Box::new(rewrite_len_calls(else_expr)),
+            },
+            span: e.span,
+        },
+        _ => e.clone(),
+    }
+}
+
+fn collect_consts(e: &Expr, out: &mut BTreeSet<i64>) {
+    match &e.kind {
+        ExprKind::IntLit(n) => {
+            out.insert(*n);
+            out.insert(n.saturating_sub(1));
+            out.insert(n.saturating_add(1));
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Old(expr) | ExprKind::View(expr) => {
+            collect_consts(expr, out)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_consts(left, out);
+            collect_consts(right, out);
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_consts(cond, out);
+            collect_consts(then_expr, out);
+            collect_consts(else_expr, out);
+        }
+        _ => {}
+    }
+}
+
+fn substitute_expr(e: &Expr, env: &BTreeMap<String, Expr>) -> Expr {
+    match &e.kind {
+        ExprKind::Var(name) => env.get(name).cloned().unwrap_or_else(|| e.clone()),
+        ExprKind::Result => env.get("result").cloned().unwrap_or_else(|| e.clone()),
+        ExprKind::Unary { op, expr } => Expr {
+            kind: ExprKind::Unary {
+                op: *op,
+                expr: Box::new(substitute_expr(expr, env)),
+            },
+            span: e.span,
+        },
+        ExprKind::Binary { op, left, right } => Expr {
+            kind: ExprKind::Binary {
+                op: *op,
+                left: Box::new(substitute_expr(left, env)),
+                right: Box::new(substitute_expr(right, env)),
+            },
+            span: e.span,
+        },
+        ExprKind::Index { base, index } => Expr {
+            kind: ExprKind::Index {
+                base: Box::new(substitute_expr(base, env)),
+                index: Box::new(substitute_expr(index, env)),
+            },
+            span: e.span,
+        },
+        ExprKind::View(inner) => Expr {
+            kind: ExprKind::View(Box::new(substitute_expr(inner, env))),
+            span: e.span,
+        },
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr {
+            kind: ExprKind::IfExpr {
+                cond: Box::new(substitute_expr(cond, env)),
+                then_expr: Box::new(substitute_expr(then_expr, env)),
+                else_expr: Box::new(substitute_expr(else_expr, env)),
+            },
+            span: e.span,
+        },
+        ExprKind::Call { callee, args } => Expr {
+            kind: ExprKind::Call {
+                callee: callee.clone(),
+                args: args
+                    .iter()
+                    .map(|a| CallArg {
+                        mode: a.mode,
+                        expr: substitute_expr(&a.expr, env),
+                    })
+                    .collect(),
+            },
+            span: e.span,
+        },
+        _ => e.clone(),
+    }
+}
+
+fn substitute_postcondition(
+    e: &Expr,
+    post_env: &BTreeMap<String, Expr>,
+    params: &[Param],
+) -> Expr {
+    match &e.kind {
+        ExprKind::Old(inner) => {
+            // `old(x)` refers to parameter's original symbolic variable `x`
+            let mut old_env = BTreeMap::new();
+            for p in params {
+                old_env.insert(p.name.clone(), make_var(&p.name, p.span));
+            }
+            substitute_expr(inner, &old_env)
+        }
+        ExprKind::Var(name) => post_env.get(name).cloned().unwrap_or_else(|| e.clone()),
+        ExprKind::Result => post_env.get("result").cloned().unwrap_or_else(|| e.clone()),
+        ExprKind::Unary { op, expr } => Expr {
+            kind: ExprKind::Unary {
+                op: *op,
+                expr: Box::new(substitute_postcondition(expr, post_env, params)),
+            },
+            span: e.span,
+        },
+        ExprKind::Binary { op, left, right } => Expr {
+            kind: ExprKind::Binary {
+                op: *op,
+                left: Box::new(substitute_postcondition(left, post_env, params)),
+                right: Box::new(substitute_postcondition(right, post_env, params)),
+            },
+            span: e.span,
+        },
+        _ => e.clone(),
+    }
+}
+
+fn make_var(name: &str, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Var(name.to_string()),
+        span,
+    }
+}
+
+fn make_int(val: i64, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::IntLit(val),
+        span,
+    }
+}
+
+fn make_bin(op: BinOp, left: Expr, right: Expr, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Binary {
+            op,
+            left: Box::new(left),
+            right: Box::new(right),
+        },
+        span,
+    }
+}
+
+fn make_len_call(var: &str, span: Span) -> Expr {
+    Expr {
+        kind: ExprKind::Call {
+            callee: "len".into(),
+            args: vec![CallArg {
+                mode: ParamMode::Borrow,
+                expr: make_var(var, span),
+            }],
+        },
+        span,
+    }
+}
+
+fn render_smt2_obligation(id: &str, assumptions: &[Expr], goal: &Expr) -> String {
+    let mut s = format!("; Obligation: {}\n(push 1)\n", id);
+    for a in assumptions {
+        s.push_str(&format!("(assert {})\n", expr_to_smt2(a)));
+    }
+    s.push_str(&format!("(assert (not {}))\n", expr_to_smt2(goal)));
+    s.push_str("(check-sat) ; expected: unsat\n(pop 1)\n");
+    s
+}
+
+fn expr_to_smt2(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::IntLit(n) => {
+            if *n < 0 {
+                format!("(- {})", -n)
+            } else {
+                n.to_string()
+            }
+        }
+        ExprKind::BoolLit(b) => b.to_string(),
+        ExprKind::Var(v) => v.clone(),
+        ExprKind::Result => "result".into(),
+        ExprKind::Old(inner) => expr_to_smt2(inner),
+        ExprKind::Call { callee, args } if callee == "len" && args.len() == 1 => {
+            format!("len_{}", args[0].expr.pretty())
+        }
+        ExprKind::Unary { op, expr } => match op {
+            UnOp::Neg => format!("(- {})", expr_to_smt2(expr)),
+            UnOp::Not => format!("(not {})", expr_to_smt2(expr)),
+        },
+        ExprKind::Binary { op, left, right } => {
+            let l = expr_to_smt2(left);
+            let r = expr_to_smt2(right);
+            match op {
+                BinOp::Add => format!("(+ {} {})", l, r),
+                BinOp::Sub => format!("(- {} {})", l, r),
+                BinOp::Mul => format!("(* {} {})", l, r),
+                BinOp::Div => format!("(div {} {})", l, r),
+                BinOp::Mod => format!("(mod {} {})", l, r),
+                BinOp::Eq => format!("(= {} {})", l, r),
+                BinOp::Ne => format!("(not (= {} {}))", l, r),
+                BinOp::Lt => format!("(< {} {})", l, r),
+                BinOp::Le => format!("(<= {} {})", l, r),
+                BinOp::Gt => format!("(> {} {})", l, r),
+                BinOp::Ge => format!("(>= {} {})", l, r),
+                BinOp::And => format!("(and {} {})", l, r),
+                BinOp::Or => format!("(or {} {})", l, r),
+                BinOp::Implies => format!("(=> {} {})", l, r),
+            }
+        }
+        _ => "true".into(),
+    }
+}

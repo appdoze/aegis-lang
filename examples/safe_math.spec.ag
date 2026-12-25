@@ -1,0 +1,14 @@
+// Locked Specification File (Human / Spec-Auditor Owned)
+// Coder agents run with `--impl-only` and cannot weaken these contracts or escalate effects.
+
+#[verified]
+spec fn clamp(x: i64, lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+    ensures  { result >= lo && result <= hi }
+    ensures  { (x < lo ==> result == lo) && (x > hi ==> result == hi) }
+
+#[verified_binary]
+spec fn safe_at(buf: [i64], idx: i64) -> i64
+    requires { idx >= 0 && idx < len(buf) }
+
+spec fn longer(x: str, y: str) -> view str

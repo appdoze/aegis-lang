@@ -1,0 +1,23 @@
+// Demonstrates Aegis Anti-Gaming Spec Mutation Auditing (`aegis audit-spec`).
+// An AI agent might try to satisfy a hollow contract like `ensures { result >= 0 }`
+// by simply returning `0` — Aegis catches this with `E_SPEC_TOO_WEAK`.
+
+#[contract]
+fn weak_abs(x: i64) -> i64
+    ensures { result >= 0 }
+{
+    if x < 0 {
+        return -x
+    }
+    return x
+}
+
+#[verified]
+fn strong_max(a: i64, b: i64) -> i64
+    ensures { result >= a && result >= b && (result == a || result == b) }
+{
+    if a >= b {
+        return a
+    }
+    return b
+}

@@ -1,0 +1,30 @@
+// Demonstrates Blood-style typed effects + Aegis Deterministic Simulation Runtime (`aegis sim`).
+// Run with: aegis sim examples/consensus_sim.ag --fn run_round --seeds 25 --fault-drop 0.25
+
+fn run_round() -> i64
+    needs { Net, Clock, Rng }
+{
+    let t0 = Clock.now()
+    let mut acks = 0
+    let mut peer = 0
+    while peer < 3 {
+        let delivered = Net.send(peer, t0)
+        if delivered {
+            acks = acks + 1
+        }
+        peer = peer + 1
+    }
+    let jitter = Rng.next(10)
+    Clock.sleep(jitter)
+    let t1 = Clock.now()
+    assert t1 > t0
+    return acks
+}
+
+fn fragile_round() -> i64
+    needs { Net }
+{
+    let ok = Net.send(1, 42)
+    assert ok
+    return 1
+}
