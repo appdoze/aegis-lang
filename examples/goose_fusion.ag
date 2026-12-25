@@ -1,0 +1,51 @@
+// Aegis v0.2 Showcase: Goose-Inspired Systems Features fused into Aegis
+// 1. #[checkfree] + --bce-lines (compile-time bounds-check elimination guarantee)
+// 2. Opt-in O(1) scoped data-stack arenas (`arena { ... }`)
+// 3. Share-nothing isolated workers with contained fault recovery (`Worker.spawn_contained`)
+
+// Guaranteed zero runtime bounds checks: any surviving check fails compilation!
+#[checkfree]
+#[verified]
+fn fast_sum_pair(buf: [i64], idx: i64) -> i64
+    requires { idx >= 0 && idx + 1 < len(buf) }
+{
+    let a = buf[idx]
+    let b = buf[idx + 1]
+    return a + b
+}
+
+// L0 function without contracts: keeps runtime bounds check (reported as RETAINED in --bce-lines)
+fn dynamic_lookup(buf: [i64], idx: i64) -> i64 {
+    return buf[idx]
+}
+
+// Opt-in O(1) scoped data-stack arena: temporary values freed in one pointer reset at `}`
+fn process_in_arena(x: i64) -> i64 {
+    let mut total = 0
+    arena scratch {
+        let tmp = x * 2
+        let bonus = tmp + 10
+        total = bonus
+    }
+    return total
+}
+
+// Isolated worker that may fail on attempt 0, demonstrating contained fault recovery
+fn flaky_worker(attempt: i64) -> i64 {
+    assert attempt > 0
+    return attempt * 10
+}
+
+// Supervisor runs share-nothing workers; crashes are contained instead of crashing the process
+fn supervise_workers() -> i64
+    needs { Worker }
+{
+    let mut attempt = 0
+    let mut succeeded = false
+    while !succeeded && attempt < 4 {
+        succeeded = Worker.spawn_contained(flaky_worker, attempt)
+        attempt = attempt + 1
+    }
+    assert succeeded
+    return attempt
+}

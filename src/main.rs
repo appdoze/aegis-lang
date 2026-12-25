@@ -35,9 +35,9 @@ fn main() {
 }
 
 fn print_usage() {
-    eprintln!("Aegis AI-Native Verified Systems Compiler (v0.1.0)");
+    eprintln!("Aegis AI-Native Verified Systems Compiler (v0.2.0)");
     eprintln!("Usage:");
-    eprintln!("  aegis check <file.ag> [--spec <file.spec.ag>] [--impl-only] [--json]");
+    eprintln!("  aegis check <file.ag> [--spec <file.spec.ag>] [--impl-only] [--bce-lines] [--json]");
     eprintln!("  aegis audit-spec <file.ag> [--json]");
     eprintln!("  aegis context <file.ag> --fn <name> [--json]");
     eprintln!("  aegis sim <file.ag> --fn <name> [--seeds N] [--seed 0xHEX] [--fault-drop P] [--json]");
@@ -60,6 +60,7 @@ fn cmd_check(args: &[String]) {
     let file = &args[0];
     let mut spec_file: Option<String> = None;
     let mut impl_only = false;
+    let mut bce_lines = false;
     let mut json_mode = false;
 
     let mut i = 1;
@@ -71,6 +72,10 @@ fn cmd_check(args: &[String]) {
             }
             "--impl-only" => {
                 impl_only = true;
+                i += 1;
+            }
+            "--bce-lines" => {
+                bce_lines = true;
                 i += 1;
             }
             "--json" => {
@@ -91,12 +96,30 @@ fn cmd_check(args: &[String]) {
         for d in &outcome.diagnostics {
             println!("{}", d);
         }
+        if bce_lines {
+            if let Some(vrep) = &outcome.verify_report {
+                println!("--bce-lines report:");
+                for site in &vrep.bce_sites {
+                    println!(
+                        "  {}:{} [{}] {} `{}` -> {}",
+                        site.line,
+                        site.col,
+                        site.fn_name,
+                        site.kind,
+                        site.expr,
+                        if site.elided { "ELIDED" } else { "RETAINED" }
+                    );
+                }
+            }
+        }
         if outcome.ok {
             if let Some(r) = &outcome.receipt {
                 println!(
-                    "PASS: verified {} function certificate(s), {} bounds check(s) elided, {} model(s) proved, {} axiom(s)",
+                    "PASS: verified {} function certificate(s), {} bounds check(s) elided ({} retained), {} checkfree fn(s), {} model(s) proved, {} axiom(s)",
                     r.kernel_verdicts.len(),
                     r.total_elided_bounds_checks,
+                    r.retained_bounds_checks,
+                    r.checkfree_functions.len(),
                     r.models_proved.len(),
                     r.axioms_used
                 );

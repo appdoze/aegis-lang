@@ -98,6 +98,7 @@ impl fmt::Display for TypeExpr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
     pub tier: VerifyTier,
+    pub checkfree: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
@@ -111,6 +112,7 @@ pub struct Function {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecFn {
     pub tier: VerifyTier,
+    pub checkfree: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
@@ -174,6 +176,11 @@ pub enum Stmt {
     While {
         cond: Expr,
         invariant: Option<Expr>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Arena {
+        name: Option<String>,
         body: Vec<Stmt>,
         span: Span,
     },

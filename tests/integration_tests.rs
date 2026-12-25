@@ -261,3 +261,115 @@ fn test_mcp_oracle_json_rpc_roundtrip() {
         assert!(m.contains_key("result"));
     }
 }
+
+#[test]
+fn test_checkfree_passes_when_elided_and_rejects_retained_bounds() {
+    let src = include_str!("../examples/goose_fusion.ag");
+    let out = run_check_source(src, None, false);
+    assert!(
+        out.ok,
+        "goose_fusion.ag should pass check, got: {:?}",
+        out.diagnostics
+    );
+    let receipt = out.receipt.expect("receipt");
+    assert!(receipt.checkfree_functions.contains(&"fast_sum_pair".to_string()));
+    assert_eq!(receipt.total_elided_bounds_checks, 2);
+    assert_eq!(receipt.retained_bounds_checks, 1); // dynamic_lookup
+
+    let vrep = out.verify_report.expect("vrep");
+    assert!(vrep.bce_sites.iter().any(|s| s.fn_name == "fast_sum_pair" && s.elided));
+    assert!(vrep.bce_sites.iter().any(|s| s.fn_name == "dynamic_lookup" && !s.elided));
+
+    // A #[checkfree] function with an unproven index MUST hard-fail with E_CHECKFREE_VIOLATION
+    let bad_checkfree = r#"
+#[checkfree]
+fn broken_hot_loop(buf: [i64], idx: i64) -> i64 {
+    return buf[idx]
+}
+"#;
+    let out2 = run_check_source(bad_checkfree, None, false);
+    assert!(!out2.ok);
+    assert!(
+        out2.diagnostics.iter().any(|d| d.code == "E_CHECKFREE_VIOLATION"),
+        "expected E_CHECKFREE_VIOLATION, got {:?}",
+        out2.diagnostics
+    );
+}
+
+#[test]
+fn test_arena_scoped_ok_and_rejects_view_escape() {
+    let escaping_assign = r#"
+fn bad_arena_escape() -> i64 {
+    let mut leaked = view "init"
+    arena scratch {
+        let local_str = "arena_only"
+        leaked = view local_str
+    }
+    return len(leaked)
+}
+"#;
+    let out = run_check_source(escaping_assign, None, false);
+    assert!(!out.ok);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_ARENA_ESCAPE"),
+        "expected E_ARENA_ESCAPE, got {:?}",
+        out.diagnostics
+    );
+
+    let escaping_return = r#"
+fn bad_arena_return() -> view str {
+    arena scratch {
+        let s = "ephemeral"
+        return view s
+    }
+}
+"#;
+    let out2 = run_check_source(escaping_return, None, false);
+    assert!(!out2.ok);
+    assert!(
+        out2.diagnostics.iter().any(|d| d.code == "E_ARENA_ESCAPE"),
+        "expected E_ARENA_ESCAPE on return, got {:?}",
+        out2.diagnostics
+    );
+}
+
+#[test]
+fn test_isolated_worker_rejects_shared_view_and_contains_faults_in_sim() {
+    // Static L0 isolation: passing a borrowed `view` into Worker.spawn_contained is forbidden
+    let bad_shared = r#"
+fn worker(s: str) -> i64 { return len(s) }
+fn bad_spawn() -> bool needs { Worker } {
+    let msg = "shared"
+    let v = view msg
+    return Worker.spawn_contained(worker, v)
+}
+"#;
+    let out = run_check_source(bad_shared, None, false);
+    assert!(!out.ok);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_WORKER_SHARED_STATE"),
+        "expected E_WORKER_SHARED_STATE, got {:?}",
+        out.diagnostics
+    );
+
+    // Deterministic simulation: attempt 0 fails inside worker (contained), attempt 1 succeeds!
+    let src = include_str!("../examples/goose_fusion.ag");
+    let cfg = SimConfig {
+        seeds: 5,
+        start_seed: 0xAE61_5000,
+        fault_drop_rate: 0.0,
+        clock_skew_max: 0,
+        max_steps: 2000,
+    };
+    let sim_res = run_sim_source(src, "supervise_workers", &cfg).expect("sim");
+    assert!(sim_res.passed, "supervisor should recover cleanly: {:?}", sim_res);
+    assert_eq!(sim_res.final_return.as_deref(), Some("2"));
+    assert!(sim_res.trace.iter().any(|t| t.contains("CONTAINED_FAIL")));
+    assert!(sim_res.trace.iter().any(|t| t.contains("-> OK")));
+
+    // Codegen lowers arena and contained workers to clean Rust
+    let (rust_code, _, _) = run_build_source(src, None, false).expect("build goose_fusion");
+    assert!(rust_code.contains("#[checkfree] GUARANTEED ZERO RUNTIME BOUNDS CHECKS"));
+    assert!(rust_code.contains("Aegis O(1) scoped data-stack arena (scratch)"));
+    assert!(rust_code.contains("std::panic::catch_unwind"));
+}

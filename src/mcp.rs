@@ -42,7 +42,7 @@ pub fn handle_mcp_request(raw: &str) -> JsonValue {
             caps.insert("tools".into(), JsonValue::Obj(BTreeMap::new()));
             let mut info = BTreeMap::new();
             info.insert("name".into(), JsonValue::Str("aegis-oracle".into()));
-            info.insert("version".into(), JsonValue::Str("0.1.0".into()));
+            info.insert("version".into(), JsonValue::Str("0.2.0".into()));
             let mut res = BTreeMap::new();
             res.insert("protocolVersion".into(), JsonValue::Str("2024-11-05".into()));
             res.insert("capabilities".into(), JsonValue::Obj(caps));

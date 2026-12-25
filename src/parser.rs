@@ -77,12 +77,12 @@ impl Parser {
     }
 
     fn parse_item(&mut self) -> Result<Item, Diagnostic> {
-        let tier = self.parse_attributes()?;
+        let (tier, checkfree) = self.parse_attributes()?;
         match self.peek().kind {
             TokenKind::Type => self.parse_type_alias().map(Item::TypeAlias),
             TokenKind::Struct => self.parse_struct().map(Item::StructDef),
-            TokenKind::Fn => self.parse_fn(tier).map(Item::Function),
-            TokenKind::Spec => self.parse_spec_fn(tier).map(Item::SpecFn),
+            TokenKind::Fn => self.parse_fn(tier, checkfree).map(Item::Function),
+            TokenKind::Spec => self.parse_spec_fn(tier, checkfree).map(Item::SpecFn),
             TokenKind::Extern => self.parse_extern_fn().map(Item::ExternFn),
             TokenKind::Model => self.parse_model().map(Item::ModelCheck),
             _ => Err(Diagnostic::error(
@@ -94,32 +94,39 @@ impl Parser {
         }
     }
 
-    fn parse_attributes(&mut self) -> Result<VerifyTier, Diagnostic> {
+    fn parse_attributes(&mut self) -> Result<(VerifyTier, bool), Diagnostic> {
         let mut tier = VerifyTier::L0Safe;
+        let mut checkfree = false;
         while self.eat(&TokenKind::Hash) {
             self.expect(&TokenKind::LBracket, "'['")?;
             let (attr, span) = self.expect_ident("attribute name")?;
             self.expect(&TokenKind::RBracket, "']'")?;
-            tier = match attr.as_str() {
-                "safe" => VerifyTier::L0Safe,
-                "tested" | "model_check" => VerifyTier::L1Tested,
-                "contract" => VerifyTier::L2Contract,
-                "verified" => VerifyTier::L3Verified,
-                "verified_binary" => VerifyTier::L3VerifiedBinary,
+            match attr.as_str() {
+                "safe" => tier = VerifyTier::L0Safe,
+                "tested" | "model_check" => tier = VerifyTier::L1Tested,
+                "contract" => tier = VerifyTier::L2Contract,
+                "verified" => tier = VerifyTier::L3Verified,
+                "verified_binary" => tier = VerifyTier::L3VerifiedBinary,
+                "checkfree" => {
+                    checkfree = true;
+                    if tier < VerifyTier::L2Contract {
+                        tier = VerifyTier::L2Contract;
+                    }
+                }
                 other => {
                     return Err(Diagnostic::error(
                         "E_PARSE_ATTR",
                         "parse",
                         span,
                         format!(
-                            "unknown verification tier attribute '#[{}]' (expected safe, tested, contract, verified, verified_binary)",
+                            "unknown attribute '#[{}]' (expected safe, tested, contract, verified, verified_binary, checkfree)",
                             other
                         ),
                     ));
                 }
             };
         }
-        Ok(tier)
+        Ok((tier, checkfree))
     }
 
     fn parse_type_alias(&mut self) -> Result<TypeAlias, Diagnostic> {
@@ -161,7 +168,7 @@ impl Parser {
         })
     }
 
-    fn parse_fn(&mut self, mut tier: VerifyTier) -> Result<Function, Diagnostic> {
+    fn parse_fn(&mut self, mut tier: VerifyTier, checkfree: bool) -> Result<Function, Diagnostic> {
         let kw = self.expect(&TokenKind::Fn, "'fn'")?;
         let (name, _) = self.expect_ident("function name")?;
         let params = self.parse_params()?;
@@ -178,6 +185,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(Function {
             tier,
+            checkfree,
             name,
             params,
             ret_ty,
@@ -189,7 +197,7 @@ impl Parser {
         })
     }
 
-    fn parse_spec_fn(&mut self, mut tier: VerifyTier) -> Result<SpecFn, Diagnostic> {
+    fn parse_spec_fn(&mut self, mut tier: VerifyTier, checkfree: bool) -> Result<SpecFn, Diagnostic> {
         let kw = self.expect(&TokenKind::Spec, "'spec'")?;
         self.expect(&TokenKind::Fn, "'fn'")?;
         let (name, _) = self.expect_ident("spec function name")?;
@@ -206,6 +214,7 @@ impl Parser {
         }
         Ok(SpecFn {
             tier,
+            checkfree,
             name,
             params,
             ret_ty,
@@ -519,6 +528,17 @@ impl Parser {
                     body,
                     span,
                 })
+            }
+            TokenKind::Arena => {
+                self.bump();
+                let name = if let TokenKind::Ident(n) = self.peek().kind.clone() {
+                    self.bump();
+                    Some(n)
+                } else {
+                    None
+                };
+                let body = self.parse_block()?;
+                Ok(Stmt::Arena { name, body, span })
             }
             TokenKind::Ident(target)
                 if matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Eq)) =>

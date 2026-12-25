@@ -43,6 +43,12 @@ impl FullCheckOutcome {
         if let Some(r) = &self.receipt {
             m.insert("trust_receipt".into(), r.to_json());
         }
+        if let Some(v) = &self.verify_report {
+            m.insert(
+                "bce_lines".into(),
+                JsonValue::Arr(v.bce_sites.iter().map(|s| s.to_json()).collect()),
+            );
+        }
         JsonValue::Obj(m)
     }
 }
@@ -109,6 +115,7 @@ pub fn run_check_source(
         .map(|m| format!("{} ({} states)", m.name, m.states_explored))
         .collect();
 
+    let retained_bounds = vrep.bce_sites.iter().filter(|s| !s.elided).count();
     let receipt = TrustReceipt {
         program_hash: sha256_hex(src.as_bytes()),
         spec_hash: spec_src.map(|s| sha256_hex(s.as_bytes())),
@@ -116,6 +123,8 @@ pub fn run_check_source(
         all_verified: !has_errors,
         axioms_used: vrep.total_axioms,
         total_elided_bounds_checks: vrep.elided_bounds_sites.len(),
+        retained_bounds_checks: retained_bounds,
+        checkfree_functions: vrep.checkfree_functions.clone(),
         capabilities: caps,
         extern_seams,
         kernel_verdicts: vrep.kernel_verdicts.clone(),

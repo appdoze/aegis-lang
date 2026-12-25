@@ -95,6 +95,7 @@ struct VarInfo {
     /// If this var is a `view`, which owned variables it borrows from.
     borrows_from: BTreeSet<String>,
     is_param: bool,
+    arena_depth: usize,
 }
 
 fn check_function_origin_and_effects(
@@ -117,6 +118,7 @@ fn check_function_origin_and_effects(
                 moved_at: None,
                 borrows_from,
                 is_param: true,
+                arena_depth: 0,
             },
         );
     }
@@ -125,6 +127,7 @@ fn check_function_origin_and_effects(
         f,
         &f.body,
         &mut env,
+        0,
         fn_effects,
         fn_sigs,
         refinements,
@@ -143,6 +146,7 @@ fn check_block(
     f: &Function,
     stmts: &[Stmt],
     env: &mut BTreeMap<String, VarInfo>,
+    arena_depth: usize,
     fn_effects: &BTreeMap<String, BTreeSet<String>>,
     fn_sigs: &BTreeMap<String, (Vec<Param>, TypeExpr)>,
     refinements: &BTreeMap<String, TypeAlias>,
@@ -174,6 +178,7 @@ fn check_block(
                         moved_at: None,
                         borrows_from: if is_view { origins } else { BTreeSet::new() },
                         is_param: false,
+                        arena_depth,
                     },
                 );
             }
@@ -182,7 +187,7 @@ fn check_block(
                 value,
                 span,
             } => {
-                check_expr(f, value, env, fn_effects, fn_sigs, refinements, diags);
+                let origins = check_expr(f, value, env, fn_effects, fn_sigs, refinements, diags);
                 let viewers = active_viewers(env, target);
                 if !viewers.is_empty() {
                     diags.push(
@@ -200,6 +205,30 @@ fn check_block(
                         .with_hint("finish using borrowed views before mutating the owner"),
                     );
                 }
+                let target_depth = env.get(target).map(|v| v.arena_depth).unwrap_or(0);
+                let is_view_rhs =
+                    matches!(value.kind, ExprKind::View(_)) || expr_returns_view(value, fn_sigs);
+                if is_view_rhs {
+                    for orig in &origins {
+                        if let Some(oinfo) = env.get(orig) {
+                            if oinfo.arena_depth > target_depth {
+                                diags.push(
+                                    Diagnostic::error(
+                                        "E_ARENA_ESCAPE",
+                                        "L0",
+                                        *span,
+                                        format!(
+                                            "view of arena-scoped variable '{}' cannot escape into outer binding '{}'",
+                                            orig, target
+                                        ),
+                                    )
+                                    .with_fn(&f.name)
+                                    .with_hint("copy an owned value out of the arena or keep the view inside the arena block"),
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Some(info) = env.get_mut(target) {
                     if !info.mutable {
                         diags.push(
@@ -214,6 +243,9 @@ fn check_block(
                         );
                     }
                     info.moved_at = None; // Re-initialized
+                    if is_view_rhs {
+                        info.borrows_from = origins;
+                    }
                 }
             }
             Stmt::If {
@@ -225,8 +257,8 @@ fn check_block(
                 check_expr(f, cond, env, fn_effects, fn_sigs, refinements, diags);
                 let mut then_env = env.clone();
                 let mut else_env = env.clone();
-                check_block(f, then_body, &mut then_env, fn_effects, fn_sigs, refinements, diags);
-                check_block(f, else_body, &mut else_env, fn_effects, fn_sigs, refinements, diags);
+                check_block(f, then_body, &mut then_env, arena_depth, fn_effects, fn_sigs, refinements, diags);
+                check_block(f, else_body, &mut else_env, arena_depth, fn_effects, fn_sigs, refinements, diags);
                 // Conservative merge: if moved in either branch, mark moved
                 for (k, info) in env.iter_mut() {
                     let m1 = then_env.get(k).and_then(|v| v.moved_at);
@@ -247,7 +279,29 @@ fn check_block(
                     check_expr(f, inv, env, fn_effects, fn_sigs, refinements, diags);
                 }
                 let mut loop_env = env.clone();
-                check_block(f, body, &mut loop_env, fn_effects, fn_sigs, refinements, diags);
+                check_block(f, body, &mut loop_env, arena_depth, fn_effects, fn_sigs, refinements, diags);
+            }
+            Stmt::Arena { body, .. } => {
+                // Scoped data-stack arena (Goose-inspired): allocations live only within `arena_depth + 1`
+                let mut arena_env = env.clone();
+                check_block(
+                    f,
+                    body,
+                    &mut arena_env,
+                    arena_depth + 1,
+                    fn_effects,
+                    fn_sigs,
+                    refinements,
+                    diags,
+                );
+                // Propagate moves of outer variables back to outer env, while dropping arena-local bindings in O(1)
+                for (k, info) in env.iter_mut() {
+                    if let Some(inner) = arena_env.get(k) {
+                        if inner.moved_at.is_some() {
+                            info.moved_at = inner.moved_at;
+                        }
+                    }
+                }
             }
             Stmt::Return { value, span } => {
                 if let Some(val) = value {
@@ -255,7 +309,21 @@ fn check_block(
                     if matches!(f.ret_ty, TypeExpr::View(_)) {
                         for orig in &origins {
                             if let Some(info) = env.get(orig) {
-                                if !info.is_param {
+                                if info.arena_depth > 0 {
+                                    diags.push(
+                                        Diagnostic::error(
+                                            "E_ARENA_ESCAPE",
+                                            "L0",
+                                            *span,
+                                            format!(
+                                                "returned view borrows from arena-scoped variable '{}' freed in O(1) at arena exit",
+                                                orig
+                                            ),
+                                        )
+                                        .with_fn(&f.name)
+                                        .with_hint("return an owned value or borrow only from function parameters"),
+                                    );
+                                } else if !info.is_param {
                                     diags.push(
                                         Diagnostic::error(
                                             "E_DANGLING_VIEW",
@@ -449,8 +517,34 @@ fn check_expr(
             ));
         }
         ExprKind::EffectCall { effect, op, args } => {
-            for a in args {
+            for (idx, a) in args.iter().enumerate() {
                 check_expr(f, a, env, fn_effects, fn_sigs, refinements, diags);
+                // Goose-inspired share-nothing worker isolation: no `view` references may cross worker boundary
+                if effect == "Worker" && op == "spawn_contained" && idx >= 1 {
+                    let is_shared_view = matches!(a.kind, ExprKind::View(_))
+                        || match &a.kind {
+                            ExprKind::Var(vname) => env
+                                .get(vname)
+                                .map(|info| !info.borrows_from.is_empty())
+                                .unwrap_or(false),
+                            _ => false,
+                        };
+                    if is_shared_view {
+                        diags.push(
+                            Diagnostic::error(
+                                "E_WORKER_SHARED_STATE",
+                                "L0",
+                                a.span,
+                                format!(
+                                    "cannot pass borrowed view `{}` into isolated worker `Worker.spawn_contained`",
+                                    a.pretty()
+                                ),
+                            )
+                            .with_fn(&f.name)
+                            .with_hint("workers share zero memory (no data races); pass flat owned values by value/move"),
+                        );
+                    }
+                }
             }
             if !f.effects.contains(effect) {
                 diags.push(

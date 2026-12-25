@@ -127,3 +127,36 @@ extern "rust" fn external_crc32(data: [i64]) -> i64
 ```
 
 Every `extern` seam is recorded explicitly in the generated `trust.json` Trust Receipt.
+
+---
+
+## 7. Goose-Inspired Guarantees (`v0.2`)
+
+### `#[checkfree]` & `--bce-lines`
+Mark hot-path functions `#[checkfree]` to make any surviving runtime bounds or division check a hard compile error (`E_CHECKFREE_VIOLATION`), and inspect exact sites with `aegis check --bce-lines`:
+
+```aegis
+#[checkfree]
+#[verified]
+fn fast_sum_pair(buf: [i64], idx: i64) -> i64
+    requires { idx >= 0 && idx + 1 < len(buf) }
+{
+    return buf[idx] + buf[idx + 1] // Both checks guaranteed ELIDED
+}
+```
+
+### Opt-In O(1) Scoped Arenas (`arena { ... }`)
+```aegis
+arena scratch {
+    let tmp = x * 2
+    total = tmp + 10
+} // Freed in O(1); escaping views are rejected with E_ARENA_ESCAPE
+```
+
+### Share-Nothing Contained Workers (`Worker.spawn_contained`)
+```aegis
+fn supervise() -> bool needs { Worker } {
+    return Worker.spawn_contained(flaky_worker, 1)
+}
+```
+Workers cannot receive borrowed `view` references (`E_WORKER_SHARED_STATE`), eliminating data races by construction. Failures inside a worker are contained and return `false` to the supervisor.

@@ -263,6 +263,20 @@ impl<'a> SimRuntime<'a> {
                         }
                     }
                 }
+                Stmt::Arena { body, .. } => {
+                    // O(1) scoped arena: inner bindings are dropped on exit, outer mutations persist
+                    let outer_keys: Vec<String> = env.keys().cloned().collect();
+                    let mut inner_env = env.clone();
+                    let ret = self.exec_block(body, &mut inner_env)?;
+                    for k in outer_keys {
+                        if let Some(v) = inner_env.get(&k) {
+                            env.insert(k, v.clone());
+                        }
+                    }
+                    if let Some(r) = ret {
+                        return Ok(Some(r));
+                    }
+                }
                 Stmt::ExprStmt { expr, .. } => {
                     let _ = self.eval_expr(expr, env)?;
                 }
@@ -357,6 +371,26 @@ impl<'a> SimRuntime<'a> {
                 }
             }
             ExprKind::EffectCall { effect, op, args } => {
+                // Goose-inspired share-nothing isolated worker with contained fault recovery
+                if effect == "Worker" && op == "spawn_contained" {
+                    let Some(first) = args.first() else {
+                        return Err("Worker.spawn_contained requires a target function name".into());
+                    };
+                    let worker_name = match &first.kind {
+                        ExprKind::Var(n) | ExprKind::StrLit(n) => n.clone(),
+                        _ => {
+                            return Err(
+                                "first argument to Worker.spawn_contained must be a function name"
+                                    .into(),
+                            )
+                        }
+                    };
+                    let mut pass_args = Vec::new();
+                    for a in &args[1..] {
+                        pass_args.push(self.eval_expr(a, env)?);
+                    }
+                    return self.spawn_contained_worker(&worker_name, &pass_args);
+                }
                 let mut eval_args = Vec::new();
                 for a in args {
                     eval_args.push(self.eval_expr(a, env)?);
@@ -383,6 +417,49 @@ impl<'a> SimRuntime<'a> {
                 self.exec_fn(f, child_env)
             }
             _ => Ok(SimVal::Unit),
+        }
+    }
+
+    fn spawn_contained_worker(
+        &mut self,
+        worker_name: &str,
+        args: &[SimVal],
+    ) -> Result<SimVal, String> {
+        let f = *self
+            .fns
+            .get(worker_name)
+            .ok_or_else(|| format!("unknown worker function '{}'", worker_name))?;
+        let child_seed = self.rng.next_u64();
+        let mut child_rt = SimRuntime {
+            fns: self.fns.clone(),
+            rng: SplitMix64(child_seed),
+            clock_ms: self.clock_ms,
+            fs: BTreeMap::new(), // Strictly isolated memory/FS (zero shared mutable state)
+            trace: Vec::new(),
+            fault_drop_rate: self.fault_drop_rate,
+            clock_skew_max: self.clock_skew_max,
+            steps: 0,
+            max_steps: self.max_steps,
+        };
+        let mut child_env = BTreeMap::new();
+        for (p, val) in f.params.iter().zip(args.iter()) {
+            child_env.insert(p.name.clone(), val.clone());
+        }
+        match child_rt.exec_fn(f, child_env) {
+            Ok(_) => {
+                self.trace.push(format!(
+                    "Worker.spawn_contained({}) -> OK (seed=0x{:x})",
+                    worker_name, child_seed
+                ));
+                Ok(SimVal::Bool(true))
+            }
+            Err(why) => {
+                self.trace.push(format!(
+                    "Worker.spawn_contained({}) -> CONTAINED_FAIL(\"{}\")",
+                    worker_name, why
+                ));
+                Ok(SimVal::Bool(false))
+            }
         }
     }
 

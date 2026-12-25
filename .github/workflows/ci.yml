@@ -28,6 +28,13 @@ jobs:
       - name: Run deterministic effect simulation
         run: cargo run --quiet -- sim examples/consensus_sim.ag --fn run_round --seeds 50 --fault-drop 0.25
 
+      - name: Verify Goose-fusion v0.2 showcase (#[checkfree], --bce-lines, arena, isolated workers)
+        run: |
+          cargo run --quiet -- check examples/goose_fusion.ag --bce-lines
+          cargo run --quiet -- sim examples/goose_fusion.ag --fn supervise_workers --seeds 10
+          cargo run --quiet -- build examples/goose_fusion.ag --out target/aegis_goose_out
+          rustc --crate-type lib target/aegis_goose_out/generated.rs -o target/aegis_goose_out/libaegis_goose.rlib
+
       - name: Lower to Rust, emit trust.json + SMT-LIB2, and compile with rustc
         run: |
           cargo run --quiet -- build examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --out target/aegis_out --emit-smt

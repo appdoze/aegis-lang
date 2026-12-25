@@ -6,21 +6,21 @@
 
 **Aegis** is a next-generation, AI-native systems programming language and verification toolchain designed for an era where AI coding agents write the majority of software and humans own **intent, specifications, capability boundaries, and trust receipts**.
 
-Aegis fuses the strongest architectural ideas from **Blood** and **Rattle** while preserving **Rust/LLVM's** production speed and ecosystem—wrapped in brand-new **anti-gaming AI guardrails** and a **Compiler-as-an-Agent-Oracle (MCP)** interface.
+Aegis fuses the strongest architectural ideas from **Blood**, **Rattle**, and **Goose** while preserving **Rust/LLVM's** production speed and ecosystem—wrapped in brand-new **anti-gaming AI guardrails** and a **Compiler-as-an-Agent-Oracle (MCP)** interface.
 
 ---
 
-## Why Aegis? (Rust vs. Blood vs. Rattle vs. Aegis)
+## Why Aegis? (Rust vs. Blood vs. Rattle vs. Goose vs. Aegis)
 
-| Dimension | Rust | Blood | Rattle | **Aegis** |
-| :--- | :--- | :--- | :--- | :--- |
-| **Memory Safety** | Ownership + `'a` lifetimes | Origin inference (`view T`), no `'a` | Ownership + linear types | **Origin inference (`view T`), no `'a` lifetimes** |
-| **Side Effects** | Implicit | Typed `needs { ... }` | Implicit | **Typed `needs { ... }` + Deterministic Fault Sim** |
-| **Verification** | Types + unit tests | Refinements + model checker | End-to-end AnTT proofs | **4-Level Graduated Ladder (L0 → L3) + Tiny Kernel** |
-| **Anti-AI-Gaming** | None | None | Manual review of specs | **Locked `--impl-only` specs + `E_SPEC_TOO_WEAK` mutation audit** |
-| **Agent Interface** | Human stderr text | Fast incremental CLI | Agent skill files | **Native MCP Oracle (`aegis mcp`), JSON counterexamples, `aegis context`** |
-| **Backend & Ecosystem** | LLVM + `crates.io` | Dev + LLVM + WASM | x86-64 Linux only | **Rust/LLVM lowering + proven bounds elision + `extern "rust"` seams** |
-| **Bootstrap Cost** | Heavy | Moderate | 4–6 hrs / 32 GiB RAM | **Zero external crates · builds offline in ~4 seconds** |
+| Dimension | Rust | Blood | Rattle | Goose | **Aegis** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Memory Safety** | Ownership + `'a` lifetimes | Origin inference (`view T`), no `'a` | Ownership + linear types | Zero-heap data stacks, no `'a` | **Origin inference (`view T`) + opt-in O(1) `arena` scopes** |
+| **Bounds Checks** | Runtime unless LLVM elides | Loop-elided SIMD | Proof-erased | `checkfree fn` + `--bce-lines` | **`#[checkfree]` + `--bce-lines` + L2/L3 proof elision** |
+| **Concurrency** | Shared mem + Send/Sync | Structured scopes | Single-threaded preview | Share-nothing `spawn_contained` | **Typed `needs` + isolated `Worker.spawn_contained` + Deterministic Sim** |
+| **Verification** | Types + unit tests | Refinements + model checker | End-to-end AnTT proofs | Bounds + loader check | **4-Level Graduated Ladder (L0 → L3) + Tiny Kernel (`trust.json`)** |
+| **Anti-AI-Gaming** | None | None | Manual spec review | None | **Locked `--impl-only` specs + `E_SPEC_TOO_WEAK` mutation audit** |
+| **Agent Interface** | Human stderr text | Fast incremental CLI | Agent skill files | Single-file C + TinyCC | **Native MCP Oracle (`aegis mcp`), JSON counterexamples, `aegis context`** |
+| **Bootstrap Cost** | Heavy | Moderate | 4–6 hrs / 32 GiB RAM | C++ compiler + C backend | **Zero external crates · builds offline in ~4 seconds** |
 
 ---
 
@@ -50,6 +50,11 @@ Lowers verified Aegis code to clean, compilable Rust:
 - Automatically synthesizes minimal Rust `'a` lifetimes from lifetime-free `view T`.
 - Emits bounds-check-elided `/* AEGIS PROVEN IN-BOUNDS */ unsafe { *buf.get_unchecked(...) }` **only** on sites backed by L2/L3 proof certificates.
 - Preserves contracted `extern "rust"` FFI seams and logs every seam transparently in `trust.json`.
+
+### 6. Goose-Inspired Performance & Isolation Guarantees (New in `v0.2`)
+- **`#[checkfree]` + `--bce-lines`:** Any function marked `#[checkfree]` fails compilation (`E_CHECKFREE_VIOLATION`) if *any* runtime bounds or division check survives proof elision. `--bce-lines` (and JSON/MCP output) reports every `ELIDED` vs. `RETAINED` site line-by-line.
+- **Opt-In O(1) Scoped Arenas (`arena scratch { ... }`):** Allocate temporary data in a scoped data-stack region with compile-time escape prevention (`E_ARENA_ESCAPE`) and O(1) bulk teardown.
+- **Share-Nothing Contained Workers (`Worker.spawn_contained`):** Isolated actors with zero shared mutable state (`E_WORKER_SHARED_STATE` rejects passing borrowed `view`s). Worker crashes/assertions are safely contained and returned to the supervisor in both `aegis sim` and lowered Rust (`catch_unwind`).
 
 ---
 
@@ -86,7 +91,11 @@ cargo run --quiet -- sim examples/consensus_sim.ag --fn run_round --seeds 25 --f
 # 6. Watch deterministic failure capture + exact seed replay
 cargo run --quiet -- sim examples/consensus_sim.ag --fn fragile_round --seeds 20 --fault-drop 0.35
 
-# 7. Lower verified Aegis to native Rust + trust.json + SMT-LIB2 obligations
+# 7. Goose-fusion v0.2 showcase: #[checkfree], --bce-lines, O(1) arena, contained workers
+cargo run --quiet -- check examples/goose_fusion.ag --bce-lines
+cargo run --quiet -- sim examples/goose_fusion.ag --fn supervise_workers --seeds 10
+
+# 8. Lower verified Aegis to native Rust + trust.json + SMT-LIB2 obligations
 cargo run --quiet -- build examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --out target/aegis_out --emit-smt
 rustc --crate-type lib target/aegis_out/generated.rs -o target/aegis_out/libaegis_gen.rlib
 ```
@@ -181,9 +190,9 @@ aegis/
 
 ## Roadmap
 
-- **v0.1 (Current Prototype):** Zero-dependency parser, L0 origin & typed-effect checker, L1 refinements & BFS model checker, L2 symbolic/difference-logic contract verifier, L3 tiny proof kernel & `trust.json`, `--impl-only` spec-lock, `audit-spec`, `context`, deterministic `sim`, Rust/LLVM lowering, and `aegis mcp`.
-- **v0.2:** Generics, algebraic enums/pattern matching, loop-invariant induction, and optional Z3/CVC5 backend bridge for nonlinear arithmetic & bitvectors.
-- **v0.3:** Persistent content-addressed semantic proof cache (`~/.aegis/proof_cache`), multi-file modules, and automatic Cargo crate seam generator for `extern "rust"`.
+- **v0.1:** Zero-dependency parser, L0 origin & typed-effect checker, L1 refinements & BFS model checker, L2 symbolic/difference-logic contract verifier, L3 tiny proof kernel & `trust.json`, `--impl-only` spec-lock, `audit-spec`, `context`, deterministic `sim`, Rust/LLVM lowering, and `aegis mcp`.
+- **v0.2 (Current):** Goose-inspired `#[checkfree]` + `--bce-lines` bounds-check elimination guarantees, opt-in O(1) scoped `arena` regions with `E_ARENA_ESCAPE` prevention, and share-nothing isolated `Worker.spawn_contained` actors with fault containment in `aegis sim` and Rust codegen.
+- **v0.3:** Generics, packed/variable-sized enums (`@packed_enum`), flat relative-offset zero-copy verified loaders, checked multi-frame `raises` returns, and optional Z3/CVC5 bridge.
 - **v0.4:** Translation validation / verified x86-64 & WASM-core kernel emitter for `#[verified_binary]` functions.
 
 ## License

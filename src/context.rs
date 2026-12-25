@@ -196,6 +196,9 @@ fn collect_callees_block(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 collect_callees_expr(cond, out);
                 collect_callees_block(body, out);
             }
+            Stmt::Arena { body, .. } => {
+                collect_callees_block(body, out);
+            }
             _ => {}
         }
     }

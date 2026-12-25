@@ -6,7 +6,7 @@ use crate::hash::sha256_hex;
 use crate::span::JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const KERNEL_VERSION: &str = "aegis-kernel-0.1.0";
+pub const KERNEL_VERSION: &str = "aegis-kernel-0.2.0";
 
 #[derive(Debug, Clone)]
 pub struct ProofCertificate {
@@ -443,6 +443,8 @@ pub struct TrustReceipt {
     pub all_verified: bool,
     pub axioms_used: usize,
     pub total_elided_bounds_checks: usize,
+    pub retained_bounds_checks: usize,
+    pub checkfree_functions: Vec<String>,
     pub capabilities: BTreeSet<String>,
     pub extern_seams: Vec<String>,
     pub kernel_verdicts: Vec<KernelVerdict>,
@@ -463,6 +465,20 @@ impl TrustReceipt {
         obj.insert(
             "elided_bounds_checks".into(),
             JsonValue::Int(self.total_elided_bounds_checks as i64),
+        );
+        obj.insert(
+            "retained_bounds_checks".into(),
+            JsonValue::Int(self.retained_bounds_checks as i64),
+        );
+        obj.insert(
+            "checkfree_functions".into(),
+            JsonValue::Arr(
+                self.checkfree_functions
+                    .iter()
+                    .cloned()
+                    .map(JsonValue::Str)
+                    .collect(),
+            ),
         );
         obj.insert(
             "capabilities".into(),

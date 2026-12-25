@@ -4,8 +4,36 @@ use crate::kernel::{
     diff_logic_entails, verify_certificate, KernelVerdict, ProofCertificate, ProofObligation,
     ProofTerm,
 };
-use crate::span::{Diagnostic, Span};
+use crate::span::{Diagnostic, JsonValue, Span};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Goose-inspired `--bce-lines` record showing every bounds/div check and whether
+/// Aegis proved it unnecessary (`elided`) or kept a runtime guard (`retained`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BceSite {
+    pub fn_name: String,
+    pub line: usize,
+    pub col: usize,
+    pub kind: String, // "bounds" or "div"
+    pub expr: String,
+    pub elided: bool,
+}
+
+impl BceSite {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("function".into(), JsonValue::Str(self.fn_name.clone()));
+        m.insert("line".into(), JsonValue::Int(self.line as i64));
+        m.insert("col".into(), JsonValue::Int(self.col as i64));
+        m.insert("kind".into(), JsonValue::Str(self.kind.clone()));
+        m.insert("expr".into(), JsonValue::Str(self.expr.clone()));
+        m.insert(
+            "status".into(),
+            JsonValue::Str(if self.elided { "elided" } else { "retained" }.into()),
+        );
+        JsonValue::Obj(m)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VerifyReport {
@@ -13,6 +41,8 @@ pub struct VerifyReport {
     pub certificates: Vec<ProofCertificate>,
     pub kernel_verdicts: Vec<KernelVerdict>,
     pub elided_bounds_sites: BTreeSet<(String, usize, usize)>, // (fn_name, line, col)
+    pub bce_sites: Vec<BceSite>,
+    pub checkfree_functions: Vec<String>,
     pub total_axioms: usize,
     pub fn_hashes: BTreeMap<String, String>,
     pub smt2_obligations: BTreeMap<String, String>,
@@ -152,7 +182,7 @@ fn contains_assume(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::While { body, .. } => {
+            Stmt::While { body, .. } | Stmt::Arena { body, .. } => {
                 if contains_assume(body) {
                     return true;
                 }
@@ -187,6 +217,9 @@ pub fn merge_specs_into_program(prog: &Program, spec_prog: Option<&Program>) -> 
                 if sf.tier > f.tier {
                     f.tier = sf.tier;
                 }
+                if sf.checkfree {
+                    f.checkfree = true;
+                }
             }
         }
     }
@@ -198,6 +231,8 @@ pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
     let mut certificates = Vec::new();
     let mut kernel_verdicts = Vec::new();
     let mut elided_bounds_sites = BTreeSet::new();
+    let mut bce_sites = Vec::new();
+    let mut checkfree_functions = Vec::new();
     let mut total_axioms = 0usize;
     let mut fn_hashes = BTreeMap::new();
     let mut smt2_obligations = BTreeMap::new();
@@ -208,6 +243,7 @@ pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
             fn_hashes.insert(f.name.clone(), hash.clone());
 
             let needs_verify = f.tier >= VerifyTier::L2Contract
+                || f.checkfree
                 || !f.requires.is_empty()
                 || !f.ensures.is_empty()
                 || has_assertions_or_indexing(&f.body);
@@ -218,9 +254,14 @@ pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
 
             let res = verify_function(f, &l0_l1.refinements, &hash);
             total_axioms += res.axioms_used;
+            let fn_had_errors = !res.diagnostics.is_empty();
             diagnostics.extend(res.diagnostics);
             for site in res.elided_sites {
                 elided_bounds_sites.insert((f.name.clone(), site.0, site.1));
+            }
+            bce_sites.extend(res.bce_sites);
+            if f.checkfree && !fn_had_errors {
+                checkfree_functions.push(f.name.clone());
             }
             smt2_obligations.insert(f.name.clone(), res.smt2);
 
@@ -252,6 +293,8 @@ pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
         certificates,
         kernel_verdicts,
         elided_bounds_sites,
+        bce_sites,
+        checkfree_functions,
         total_axioms,
         fn_hashes,
         smt2_obligations,
@@ -287,6 +330,11 @@ fn has_assertions_or_indexing(stmts: &[Stmt]) -> bool {
             }
             Stmt::While { cond, body, .. } => {
                 if expr_has_index_or_div(cond) || has_assertions_or_indexing(body) {
+                    return true;
+                }
+            }
+            Stmt::Arena { body, .. } => {
+                if has_assertions_or_indexing(body) {
                     return true;
                 }
             }
@@ -347,6 +395,7 @@ struct FnVerifyResult {
     diagnostics: Vec<Diagnostic>,
     certificate: Option<ProofCertificate>,
     elided_sites: Vec<(usize, usize)>,
+    bce_sites: Vec<BceSite>,
     axioms_used: usize,
     smt2: String,
 }
@@ -359,6 +408,8 @@ fn verify_function(
     let mut diags = Vec::new();
     let mut obligations = Vec::new();
     let mut elided_sites = Vec::new();
+    let mut bce_sites = Vec::new();
+    let mut seen_bce: BTreeSet<(usize, usize, String)> = BTreeSet::new();
 
     // Base preconditions from `requires` + parameter refinements + u64 non-negativity
     let mut base_assumptions = f.requires.clone();
@@ -472,6 +523,16 @@ fn verify_function(
                     match prove_goal(&path.conds, &goal) {
                         Some(term) => {
                             elided_sites.push((span.line, span.col));
+                            if seen_bce.insert((span.line, span.col, "bounds".into())) {
+                                bce_sites.push(BceSite {
+                                    fn_name: f.name.clone(),
+                                    line: span.line,
+                                    col: span.col,
+                                    kind: "bounds".into(),
+                                    expr: format!("{}[{}]", base.pretty(), index.pretty()),
+                                    elided: true,
+                                });
+                            }
                             obligations.push(ProofObligation {
                                 id: ob_id,
                                 assumptions: path.conds.clone(),
@@ -480,29 +541,68 @@ fn verify_function(
                             });
                         }
                         None => {
-                            all_proved = false;
-                            let ce = find_counterexample(&f.params, &path.conds, &goal);
-                            let mut d = Diagnostic::error(
-                                "E_BOUNDS_UNPROVEN",
-                                f.tier.as_str(),
-                                *span,
-                                format!(
-                                    "cannot prove index `{}` is within bounds of `{}` (required for zero-check access)",
+                            if seen_bce.insert((span.line, span.col, "bounds".into())) {
+                                bce_sites.push(BceSite {
+                                    fn_name: f.name.clone(),
+                                    line: span.line,
+                                    col: span.col,
+                                    kind: "bounds".into(),
+                                    expr: format!("{}[{}]", base.pretty(), index.pretty()),
+                                    elided: false,
+                                });
+                            }
+                            // In L0/L1 non-checkfree functions, keep runtime bounds check and report in --bce-lines.
+                            // In #[checkfree] or L2/L3 functions, an unproven bounds check is a hard error!
+                            if f.checkfree {
+                                all_proved = false;
+                                let ce = find_counterexample(&f.params, &path.conds, &goal);
+                                let mut d = Diagnostic::error(
+                                    "E_CHECKFREE_VIOLATION",
+                                    "checkfree",
+                                    *span,
+                                    format!(
+                                        "#[checkfree] function '{}' retains runtime bounds check on `{}[{}]`",
+                                        f.name,
+                                        base.pretty(),
+                                        index.pretty()
+                                    ),
+                                )
+                                .with_fn(&f.name)
+                                .with_hint(format!(
+                                    "add `requires {{ {} >= 0 && {} < len({}) }}` or guard with an `if` branch to make this check-free",
+                                    index.pretty(),
                                     index.pretty(),
                                     base.pretty()
-                                ),
-                            )
-                            .with_fn(&f.name)
-                            .with_hint(format!(
-                                "add `requires {{ {} >= 0 && {} < len({}) }}` or guard with an `if` branch",
-                                index.pretty(),
-                                index.pretty(),
-                                base.pretty()
-                            ));
-                            if let Some(c) = ce {
-                                d = d.with_counterexample(c);
+                                ));
+                                if let Some(c) = ce {
+                                    d = d.with_counterexample(c);
+                                }
+                                diags.push(d);
+                            } else if f.tier >= VerifyTier::L2Contract {
+                                all_proved = false;
+                                let ce = find_counterexample(&f.params, &path.conds, &goal);
+                                let mut d = Diagnostic::error(
+                                    "E_BOUNDS_UNPROVEN",
+                                    f.tier.as_str(),
+                                    *span,
+                                    format!(
+                                        "cannot prove index `{}` is within bounds of `{}` (required for zero-check access)",
+                                        index.pretty(),
+                                        base.pretty()
+                                    ),
+                                )
+                                .with_fn(&f.name)
+                                .with_hint(format!(
+                                    "add `requires {{ {} >= 0 && {} < len({}) }}` or guard with an `if` branch",
+                                    index.pretty(),
+                                    index.pretty(),
+                                    base.pretty()
+                                ));
+                                if let Some(c) = ce {
+                                    d = d.with_counterexample(c);
+                                }
+                                diags.push(d);
                             }
-                            diags.push(d);
                         }
                     }
                 }
@@ -512,23 +612,47 @@ fn verify_function(
                     let goal = make_bin(BinOp::Ne, divisor.clone(), make_int(0, *span), *span);
                     smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, &goal));
                     match prove_goal(&path.conds, &goal) {
-                        Some(term) => obligations.push(ProofObligation {
-                            id: ob_id,
-                            assumptions: path.conds.clone(),
-                            goal,
-                            term,
-                        }),
+                        Some(term) => {
+                            if seen_bce.insert((span.line, span.col, "div".into())) {
+                                bce_sites.push(BceSite {
+                                    fn_name: f.name.clone(),
+                                    line: span.line,
+                                    col: span.col,
+                                    kind: "div".into(),
+                                    expr: format!("div by {}", divisor.pretty()),
+                                    elided: true,
+                                });
+                            }
+                            obligations.push(ProofObligation {
+                                id: ob_id,
+                                assumptions: path.conds.clone(),
+                                goal,
+                                term,
+                            });
+                        }
                         None => {
+                            if seen_bce.insert((span.line, span.col, "div".into())) {
+                                bce_sites.push(BceSite {
+                                    fn_name: f.name.clone(),
+                                    line: span.line,
+                                    col: span.col,
+                                    kind: "div".into(),
+                                    expr: format!("div by {}", divisor.pretty()),
+                                    elided: false,
+                                });
+                            }
                             all_proved = false;
                             let ce = find_counterexample(&f.params, &path.conds, &goal);
+                            let code = if f.checkfree {
+                                "E_CHECKFREE_VIOLATION"
+                            } else {
+                                "E_DIV_BY_ZERO"
+                            };
                             let mut d = Diagnostic::error(
-                                "E_DIV_BY_ZERO",
-                                f.tier.as_str(),
+                                code,
+                                if f.checkfree { "checkfree" } else { f.tier.as_str() },
                                 *span,
-                                format!(
-                                    "divisor `{}` may be zero",
-                                    divisor.pretty()
-                                ),
+                                format!("divisor `{}` may be zero", divisor.pretty()),
                             )
                             .with_fn(&f.name)
                             .with_hint(format!("add `requires {{ {} != 0 }}`", divisor.pretty()));
@@ -605,6 +729,7 @@ fn verify_function(
         diagnostics: diags,
         certificate,
         elided_sites,
+        bce_sites,
         axioms_used,
         smt2: smt2_lines.join("\n"),
     }
@@ -705,6 +830,10 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                         span: *span,
                     });
                     next_paths.push(path);
+                }
+                Stmt::Arena { body, .. } => {
+                    let out = sym_exec_block(body, vec![path]);
+                    next_paths.extend(out);
                 }
                 Stmt::ExprStmt { expr, .. } => {
                     let sym_e = substitute_expr(expr, &path.env);

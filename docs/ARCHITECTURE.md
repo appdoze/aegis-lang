@@ -87,6 +87,12 @@ flowchart TD
 3. **Formal Hardware Semantics for Critical Kernels:**
    * Functions marked `#[verified_binary]` bypass general-purpose unverified optimizations and lower through either a **verified x86-64/ARM64/WASM-core emitter** or **SMT translation validation** proving the machine code refines the IR.
 
+### C. Inherited from Goose (Layout, Bounds Guarantees & Share-Nothing Isolation)
+1. **`#[checkfree]` + `--bce-lines`:** Turns any surviving runtime bounds or division check into a compile error (`E_CHECKFREE_VIOLATION`) and emits machine-readable line-level BCE reports so AI agents can verify performance guarantees alongside correctness.
+2. **Opt-In O(1) Scoped Data-Stack Arenas (`arena { ... }`):** Scoped memory regions with compile-time escape checking (`E_ARENA_ESCAPE`) and O(1) bulk teardown without forcing a global no-heap restriction.
+3. **Share-Nothing Isolated Workers (`Worker.spawn_contained`):** Zero shared mutable memory across workers (`E_WORKER_SHARED_STATE` rejects borrowed views), eliminating data races and locks while containing worker crashes cleanly in both `aegis sim` and native execution.
+4. **Future Layout Pillar (v0.3):** Flat pointerless inline records with narrow relative offsets + L3-verified zero-copy deserialization and opt-in variable-sized `@packed_enum` layouts.
+
 ---
 
 ## 4. The 4-Level Graduated Verification Ladder
