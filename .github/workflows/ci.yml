@@ -35,6 +35,13 @@ jobs:
           cargo run --quiet -- build examples/goose_fusion.ag --out target/aegis_goose_out
           rustc --crate-type lib target/aegis_goose_out/generated.rs -o target/aegis_goose_out/libaegis_goose.rlib
 
+      - name: Verify AegisStream app (--impl-only, loop-invariant proofs, --bce-lines, sim, native rustc -O)
+        run: |
+          cargo run --quiet -- check apps/aegis_stream/stream_core.ag --spec apps/aegis_stream/stream_core.spec.ag --impl-only --bce-lines
+          cargo run --quiet -- sim apps/aegis_stream/stream_core.ag --fn run_resilient_ingest --seeds 30 --fault-drop 0.30
+          cargo run --quiet -- build apps/aegis_stream/stream_core.ag --spec apps/aegis_stream/stream_core.spec.ag --impl-only --out target/aegis_stream_out --emit-smt
+          rustc -O apps/aegis_stream/bench_harness.rs -o target/aegis_stream_out/aegis_stream_bench
+
       - name: Lower to Rust, emit trust.json + SMT-LIB2, and compile with rustc
         run: |
           cargo run --quiet -- build examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --out target/aegis_out --emit-smt

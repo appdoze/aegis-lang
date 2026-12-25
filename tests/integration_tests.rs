@@ -373,3 +373,125 @@ fn bad_spawn() -> bool needs { Worker } {
     assert!(rust_code.contains("Aegis O(1) scoped data-stack arena (scratch)"));
     assert!(rust_code.contains("std::panic::catch_unwind"));
 }
+
+#[test]
+fn test_loop_invariant_proves_checkfree_bounds_and_rejects_off_by_one() {
+    let valid_loop = r#"
+#[checkfree]
+#[verified]
+fn sum_all(buf: [i64]) -> i64 {
+    let n = len(buf)
+    let mut i = 0
+    let mut acc = 0
+    while i < n invariant { i >= 0 && i <= n } {
+        acc = acc + buf[i]
+        i = i + 1
+    }
+    return acc
+}
+"#;
+    let out = run_check_source(valid_loop, None, false);
+    assert!(out.ok, "valid loop should pass: {:?}", out.diagnostics);
+    let r = out.receipt.unwrap();
+    assert_eq!(r.total_elided_bounds_checks, 1);
+    assert_eq!(r.retained_bounds_checks, 0);
+
+    // Off-by-one loop `i <= n` MUST fail #[checkfree] because `buf[n]` is out of bounds!
+    let off_by_one = r#"
+#[checkfree]
+fn buggy_sum(buf: [i64]) -> i64 {
+    let n = len(buf)
+    let mut i = 0
+    let mut acc = 0
+    while i <= n invariant { i >= 0 && i <= n } {
+        acc = acc + buf[i]
+        i = i + 1
+    }
+    return acc
+}
+"#;
+    let out2 = run_check_source(off_by_one, None, false);
+    assert!(!out2.ok);
+    assert!(
+        out2.diagnostics.iter().any(|d| d.code == "E_CHECKFREE_VIOLATION"),
+        "expected E_CHECKFREE_VIOLATION for off-by-one loop, got {:?}",
+        out2.diagnostics
+    );
+
+    // Broken inductive step (invariant claims i <= n - 1, but loop runs while i < n and increments i to n!)
+    let bad_inductive = r#"
+#[verified]
+fn bad_inv(buf: [i64]) -> i64 {
+    let n = len(buf)
+    let mut i = 0
+    while i < n invariant { i >= 0 && i < n } {
+        i = i + 1
+    }
+    return i
+}
+"#;
+    let out3 = run_check_source(bad_inductive, None, false);
+    assert!(!out3.ok);
+    assert!(
+        out3.diagnostics.iter().any(|d| d.code == "E_LOOP_INVARIANT_FAILED"),
+        "expected E_LOOP_INVARIANT_FAILED, got {:?}",
+        out3.diagnostics
+    );
+}
+
+#[test]
+fn test_div_by_zero_rejected_and_proven_when_guarded() {
+    let bad_div = r#"
+#[checkfree]
+fn unsafe_div(a: i64, b: i64) -> i64 {
+    return a / b
+}
+"#;
+    let out = run_check_source(bad_div, None, false);
+    assert!(!out.ok);
+    assert!(out.diagnostics.iter().any(|d| d.code == "E_CHECKFREE_VIOLATION"));
+
+    let safe_div = r#"
+#[checkfree]
+fn safe_div(a: i64, b: i64) -> i64
+    requires { b > 0 }
+{
+    return a / b
+}
+"#;
+    let out2 = run_check_source(safe_div, None, false);
+    assert!(out2.ok, "guarded div should pass: {:?}", out2.diagnostics);
+}
+
+#[test]
+fn test_aegis_stream_app_full_verification_spec_lock_and_sim() {
+    let src = include_str!("../apps/aegis_stream/stream_core.ag");
+    let spec = include_str!("../apps/aegis_stream/stream_core.spec.ag");
+
+    let out = run_check_source(src, Some(spec), true);
+    assert!(
+        out.ok,
+        "AegisStream app failed verification: {:?}",
+        out.diagnostics
+    );
+    let receipt = out.receipt.expect("receipt");
+    assert!(receipt.all_verified);
+    assert!(receipt.impl_only_locked);
+    assert_eq!(receipt.axioms_used, 0);
+    assert_eq!(receipt.retained_bounds_checks, 0);
+    assert_eq!(receipt.total_elided_bounds_checks, 9); // 2 + 4 + 2 + 1 bounds checks elided!
+    assert_eq!(receipt.checkfree_functions.len(), 4);
+    assert_eq!(receipt.models_proved.len(), 1);
+    assert!(receipt.models_proved[0].starts_with("CircuitBreaker"));
+
+    // Run deterministic simulation with 30% packet drops and verify resilient ingest recovers
+    let cfg = SimConfig {
+        seeds: 30,
+        start_seed: 0xAE61_5000,
+        fault_drop_rate: 0.30,
+        clock_skew_max: 15,
+        max_steps: 5000,
+    };
+    let sim = run_sim_source(src, "run_resilient_ingest", &cfg).expect("sim");
+    assert!(sim.passed, "resilient ingest failed sim: {:?}", sim);
+}

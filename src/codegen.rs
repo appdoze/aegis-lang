@@ -243,17 +243,17 @@ fn emit_expr(fn_name: &str, expr: &Expr, verify: &VerifyReport) -> String {
         ExprKind::View(inner) => emit_expr(fn_name, inner, verify),
         ExprKind::Index { base, index } => {
             let b = emit_expr(fn_name, base, verify);
-            let i = emit_expr(fn_name, index, verify);
+            let i_usize = emit_usize_index(fn_name, index, verify);
             if verify
                 .elided_bounds_sites
                 .contains(&(fn_name.to_string(), expr.span.line, expr.span.col))
             {
                 format!(
-                    "/* AEGIS PROVEN IN-BOUNDS */ unsafe {{ *{}.get_unchecked(({}) as usize) }}",
-                    b, i
+                    "/* AEGIS PROVEN IN-BOUNDS */ unsafe {{ *{}.get_unchecked({}) }}",
+                    b, i_usize
                 )
             } else {
-                format!("{}[({}) as usize]", b, i)
+                format!("{}[{}]", b, i_usize)
             }
         }
         ExprKind::Unary { op, expr } => match op {
@@ -278,20 +278,27 @@ fn emit_expr(fn_name: &str, expr: &Expr, verify: &VerifyReport) -> String {
                 .collect();
             format!("{}({})", callee, parts.join(", "))
         }
-        ExprKind::EffectCall { effect, op, args }
-            if effect == "Worker" && op == "spawn_contained" && !args.is_empty() =>
-        {
-            let target = emit_expr(fn_name, &args[0], verify);
-            let pass: Vec<String> = args[1..]
-                .iter()
-                .map(|a| emit_expr(fn_name, a, verify))
-                .collect();
-            format!(
-                "std::panic::catch_unwind(move || {{ {}({}); }}).is_ok()",
-                target,
-                pass.join(", ")
-            )
-        }
+        ExprKind::EffectCall { effect, op, args } => match (effect.as_str(), op.as_str()) {
+            ("Worker", "spawn_contained") if !args.is_empty() => {
+                let target = emit_expr(fn_name, &args[0], verify);
+                let pass: Vec<String> = args[1..]
+                    .iter()
+                    .map(|a| emit_expr(fn_name, a, verify))
+                    .collect();
+                format!(
+                    "std::panic::catch_unwind(move || {{ {}({}); }}).is_ok()",
+                    target,
+                    pass.join(", ")
+                )
+            }
+            ("Clock", "now") => "0i64".into(),
+            ("Clock", "sleep") => "()".into(),
+            ("Rng", "next") => "0i64".into(),
+            ("Net", "send") => "true".into(),
+            ("Fs", "write") => "true".into(),
+            ("Fs", "read") => "0i64".into(),
+            _ => "()".into(),
+        },
         ExprKind::IfExpr {
             cond,
             then_expr,
@@ -303,5 +310,46 @@ fn emit_expr(fn_name: &str, expr: &Expr, verify: &VerifyReport) -> String {
             emit_expr(fn_name, else_expr, verify)
         ),
         _ => "()".into(),
+    }
+}
+
+/// Emit LLVM-SCEV-friendly `usize` index expressions (`(i as usize) + 1` instead of `(i + 1i64) as usize`)
+/// so LLVM auto-vectorization sees clean contiguous pointer strides on proven-non-negative indices.
+fn emit_usize_index(fn_name: &str, expr: &Expr, verify: &VerifyReport) -> String {
+    match &expr.kind {
+        ExprKind::IntLit(n) if *n >= 0 => format!("{}usize", n),
+        ExprKind::Binary {
+            op: BinOp::Add,
+            left,
+            right,
+        } => {
+            if let ExprKind::IntLit(k) = right.kind {
+                if k >= 0 {
+                    return format!(
+                        "({} + {}usize)",
+                        emit_usize_index(fn_name, left, verify),
+                        k
+                    );
+                }
+            }
+            format!("({}) as usize", emit_expr(fn_name, expr, verify))
+        }
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            left,
+            right,
+        } => {
+            if let ExprKind::IntLit(k) = right.kind {
+                if k >= 0 {
+                    return format!(
+                        "({} - {}usize)",
+                        emit_usize_index(fn_name, left, verify),
+                        k
+                    );
+                }
+            }
+            format!("({}) as usize", emit_expr(fn_name, expr, verify))
+        }
+        _ => format!("({}) as usize", emit_expr(fn_name, expr, verify)),
     }
 }

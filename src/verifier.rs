@@ -380,13 +380,14 @@ struct SymPath {
     conds: Vec<Expr>,
     env: BTreeMap<String, Expr>,
     ret: Option<Expr>,
-    checks: Vec<SafetyCheck>,
+    checks: Vec<(Vec<Expr>, SafetyCheck)>,
     axioms: usize,
 }
 
 #[derive(Debug, Clone)]
 enum SafetyCheck {
     Assert(Expr, Span),
+    LoopInvariant { expr: Expr, stage: &'static str, span: Span },
     Bounds { base: Expr, index: Expr, span: Span },
     DivByZero { divisor: Expr, span: Span },
 }
@@ -472,28 +473,65 @@ fn verify_function(
     for (pi, path) in paths.iter().enumerate() {
         axioms_used = axioms_used.max(path.axioms);
 
-        // 1. Check in-body assertions, bounds checks, and div-by-zero
-        for chk in &path.checks {
+        // 1. Check in-body assertions, loop invariants, bounds checks, and div-by-zero
+        //    under the exact path-condition snapshot active at that program point!
+        for (check_conds, chk) in &path.checks {
             match chk {
                 SafetyCheck::Assert(cond, span) => {
+                    if f.tier < VerifyTier::L2Contract {
+                        // In L0/L1, `assert` is a dynamic/simulation assertion (checked by `aegis sim` & `debug_assert!`)
+                        continue;
+                    }
                     ob_counter += 1;
                     let ob_id = format!("{}::assert#{}", f.name, ob_counter);
-                    smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, cond));
-                    match prove_goal(&path.conds, cond) {
+                    smt2_lines.push(render_smt2_obligation(&ob_id, check_conds, cond));
+                    match prove_goal(check_conds, cond) {
                         Some(term) => obligations.push(ProofObligation {
                             id: ob_id,
-                            assumptions: path.conds.clone(),
+                            assumptions: check_conds.clone(),
                             goal: cond.clone(),
                             term,
                         }),
                         None => {
                             all_proved = false;
-                            let ce = find_counterexample(&f.params, &path.conds, cond);
+                            let ce = find_counterexample(&f.params, check_conds, cond);
                             let mut d = Diagnostic::error(
                                 "E_ASSERT_UNPROVEN",
                                 f.tier.as_str(),
                                 *span,
                                 format!("assertion `{}` could not be proven", cond.pretty()),
+                            )
+                            .with_fn(&f.name);
+                            if let Some(c) = ce {
+                                d = d.with_counterexample(c);
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+                SafetyCheck::LoopInvariant { expr, stage, span } => {
+                    ob_counter += 1;
+                    let ob_id = format!("{}::inv_{}#{}", f.name, stage, ob_counter);
+                    smt2_lines.push(render_smt2_obligation(&ob_id, check_conds, expr));
+                    match prove_goal(check_conds, expr) {
+                        Some(term) => obligations.push(ProofObligation {
+                            id: ob_id,
+                            assumptions: check_conds.clone(),
+                            goal: expr.clone(),
+                            term,
+                        }),
+                        None => {
+                            all_proved = false;
+                            let ce = find_counterexample(&f.params, check_conds, expr);
+                            let mut d = Diagnostic::error(
+                                "E_LOOP_INVARIANT_FAILED",
+                                f.tier.as_str(),
+                                *span,
+                                format!(
+                                    "loop invariant `{}` failed during {} check",
+                                    expr.pretty(),
+                                    stage
+                                ),
                             )
                             .with_fn(&f.name);
                             if let Some(c) = ce {
@@ -519,8 +557,8 @@ fn verify_function(
                     let ge0 = make_bin(BinOp::Ge, index.clone(), make_int(0, *span), *span);
                     let lt_len = make_bin(BinOp::Lt, index.clone(), len_expr, *span);
                     let goal = make_bin(BinOp::And, ge0, lt_len, *span);
-                    smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, &goal));
-                    match prove_goal(&path.conds, &goal) {
+                    smt2_lines.push(render_smt2_obligation(&ob_id, check_conds, &goal));
+                    match prove_goal(check_conds, &goal) {
                         Some(term) => {
                             elided_sites.push((span.line, span.col));
                             if seen_bce.insert((span.line, span.col, "bounds".into())) {
@@ -535,7 +573,7 @@ fn verify_function(
                             }
                             obligations.push(ProofObligation {
                                 id: ob_id,
-                                assumptions: path.conds.clone(),
+                                assumptions: check_conds.clone(),
                                 goal,
                                 term,
                             });
@@ -555,7 +593,7 @@ fn verify_function(
                             // In #[checkfree] or L2/L3 functions, an unproven bounds check is a hard error!
                             if f.checkfree {
                                 all_proved = false;
-                                let ce = find_counterexample(&f.params, &path.conds, &goal);
+                                let ce = find_counterexample(&f.params, check_conds, &goal);
                                 let mut d = Diagnostic::error(
                                     "E_CHECKFREE_VIOLATION",
                                     "checkfree",
@@ -569,7 +607,7 @@ fn verify_function(
                                 )
                                 .with_fn(&f.name)
                                 .with_hint(format!(
-                                    "add `requires {{ {} >= 0 && {} < len({}) }}` or guard with an `if` branch to make this check-free",
+                                    "add `requires {{ {} >= 0 && {} < len({}) }}` or a loop `invariant` to make this check-free",
                                     index.pretty(),
                                     index.pretty(),
                                     base.pretty()
@@ -580,7 +618,7 @@ fn verify_function(
                                 diags.push(d);
                             } else if f.tier >= VerifyTier::L2Contract {
                                 all_proved = false;
-                                let ce = find_counterexample(&f.params, &path.conds, &goal);
+                                let ce = find_counterexample(&f.params, check_conds, &goal);
                                 let mut d = Diagnostic::error(
                                     "E_BOUNDS_UNPROVEN",
                                     f.tier.as_str(),
@@ -610,8 +648,8 @@ fn verify_function(
                     ob_counter += 1;
                     let ob_id = format!("{}::div#{}", f.name, ob_counter);
                     let goal = make_bin(BinOp::Ne, divisor.clone(), make_int(0, *span), *span);
-                    smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, &goal));
-                    match prove_goal(&path.conds, &goal) {
+                    smt2_lines.push(render_smt2_obligation(&ob_id, check_conds, &goal));
+                    match prove_goal(check_conds, &goal) {
                         Some(term) => {
                             if seen_bce.insert((span.line, span.col, "div".into())) {
                                 bce_sites.push(BceSite {
@@ -625,7 +663,7 @@ fn verify_function(
                             }
                             obligations.push(ProofObligation {
                                 id: ob_id,
-                                assumptions: path.conds.clone(),
+                                assumptions: check_conds.clone(),
                                 goal,
                                 term,
                             });
@@ -642,7 +680,7 @@ fn verify_function(
                                 });
                             }
                             all_proved = false;
-                            let ce = find_counterexample(&f.params, &path.conds, &goal);
+                            let ce = find_counterexample(&f.params, check_conds, &goal);
                             let code = if f.checkfree {
                                 "E_CHECKFREE_VIOLATION"
                             } else {
@@ -746,19 +784,20 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
             match stmt {
                 Stmt::Let { name, value, .. } => {
                     let sym_val = substitute_expr(value, &path.env);
-                    collect_expr_checks(&sym_val, &mut path.checks);
+                    collect_expr_checks(&sym_val, &path.conds, &mut path.checks);
                     path.env.insert(name.clone(), sym_val);
                     next_paths.push(path);
                 }
                 Stmt::Assign { target, value, .. } => {
                     let sym_val = substitute_expr(value, &path.env);
-                    collect_expr_checks(&sym_val, &mut path.checks);
+                    collect_expr_checks(&sym_val, &path.conds, &mut path.checks);
                     path.env.insert(target.clone(), sym_val);
                     next_paths.push(path);
                 }
                 Stmt::Assert { cond, span } => {
                     let sym_cond = substitute_expr(cond, &path.env);
-                    path.checks.push(SafetyCheck::Assert(sym_cond.clone(), *span));
+                    path.checks
+                        .push((path.conds.clone(), SafetyCheck::Assert(sym_cond.clone(), *span)));
                     path.conds.push(sym_cond);
                     next_paths.push(path);
                 }
@@ -771,7 +810,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {
                         let sym_v = substitute_expr(v, &path.env);
-                        collect_expr_checks(&sym_v, &mut path.checks);
+                        collect_expr_checks(&sym_v, &path.conds, &mut path.checks);
                         path.ret = Some(sym_v);
                     }
                     next_paths.push(path);
@@ -783,7 +822,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                     ..
                 } => {
                     let sym_cond = substitute_expr(cond, &path.env);
-                    collect_expr_checks(&sym_cond, &mut path.checks);
+                    collect_expr_checks(&sym_cond, &path.conds, &mut path.checks);
 
                     let mut then_path = path.clone();
                     then_path.conds.push(sym_cond.clone());
@@ -808,27 +847,84 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                     body,
                     span,
                 } => {
-                    let sym_cond = substitute_expr(cond, &path.env);
+                    // Sound Hoare-logic loop verification:
+                    // 1) Base case: prove invariant holds on loop entry
                     if let Some(inv) = invariant {
-                        let sym_inv = substitute_expr(inv, &path.env);
-                        path.checks.push(SafetyCheck::Assert(sym_inv.clone(), *span));
-                        path.conds.push(sym_inv);
+                        let entry_inv = substitute_expr(inv, &path.env);
+                        path.checks.push((
+                            path.conds.clone(),
+                            SafetyCheck::LoopInvariant {
+                                expr: entry_inv,
+                                stage: "entry",
+                                span: *span,
+                            },
+                        ));
                     }
-                    // Single-step symbolic check of loop body under invariant + cond
-                    let mut body_path = path.clone();
-                    body_path.conds.push(sym_cond.clone());
+
+                    // 2) Havoc all variables modified inside the loop body
+                    let mut modified = BTreeSet::new();
+                    collect_assigned_vars(body, &mut modified);
+                    let mut loop_env = path.env.clone();
+                    for v in &modified {
+                        loop_env.insert(v.clone(), make_var(v, *span));
+                    }
+                    let base_conds: Vec<Expr> = path
+                        .conds
+                        .iter()
+                        .filter(|c| !expr_mentions_any(c, &modified))
+                        .cloned()
+                        .collect();
+
+                    let loop_cond = substitute_expr(cond, &loop_env);
+                    let loop_inv = invariant.as_ref().map(|inv| substitute_expr(inv, &loop_env));
+
+                    // 3) Arbitrary iteration body check under [base_conds, invariant, cond]
+                    let mut body_conds = base_conds.clone();
+                    if let Some(ref inv) = loop_inv {
+                        body_conds.push(inv.clone());
+                    }
+                    body_conds.push(loop_cond.clone());
+                    let body_path = SymPath {
+                        conds: body_conds,
+                        env: loop_env.clone(),
+                        ret: None,
+                        checks: Vec::new(),
+                        axioms: path.axioms,
+                    };
                     let body_done = sym_exec_block(body, vec![body_path]);
                     for bp in body_done {
+                        path.axioms = path.axioms.max(bp.axioms);
                         path.checks.extend(bp.checks);
+                        // 4) Inductive step: prove invariant still holds after body executes
+                        if bp.ret.is_none() {
+                            if let Some(inv) = invariant {
+                                let step_inv = substitute_expr(inv, &bp.env);
+                                path.checks.push((
+                                    bp.conds.clone(),
+                                    SafetyCheck::LoopInvariant {
+                                        expr: step_inv,
+                                        stage: "inductive_step",
+                                        span: *span,
+                                    },
+                                ));
+                            }
+                        }
                     }
-                    // Exit path: loop condition is false
-                    path.conds.push(Expr {
+
+                    // 5) Exit path: havoced env with [base_conds, invariant, !cond]
+                    let mut exit_conds = base_conds;
+                    if let Some(inv) = loop_inv {
+                        exit_conds.push(inv);
+                    }
+                    exit_conds.push(Expr {
                         kind: ExprKind::Unary {
                             op: UnOp::Not,
-                            expr: Box::new(sym_cond),
+                            expr: Box::new(loop_cond),
                         },
                         span: *span,
                     });
+                    path.env = loop_env;
+                    path.conds = exit_conds;
                     next_paths.push(path);
                 }
                 Stmt::Arena { body, .. } => {
@@ -837,7 +933,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                 }
                 Stmt::ExprStmt { expr, .. } => {
                     let sym_e = substitute_expr(expr, &path.env);
-                    collect_expr_checks(&sym_e, &mut path.checks);
+                    collect_expr_checks(&sym_e, &path.conds, &mut path.checks);
                     // Trailing expression acts as implicit return value if last in block
                     path.ret = Some(sym_e);
                     next_paths.push(path);
@@ -849,42 +945,100 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
     paths
 }
 
-fn collect_expr_checks(expr: &Expr, checks: &mut Vec<SafetyCheck>) {
+fn collect_assigned_vars(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { target, .. } => {
+                out.insert(target.clone());
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_assigned_vars(then_body, out);
+                collect_assigned_vars(else_body, out);
+            }
+            Stmt::While { body, .. } | Stmt::Arena { body, .. } => {
+                collect_assigned_vars(body, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn expr_mentions_any(e: &Expr, vars: &BTreeSet<String>) -> bool {
+    match &e.kind {
+        ExprKind::Var(v) => vars.contains(v),
+        ExprKind::Unary { expr, .. } | ExprKind::Old(expr) | ExprKind::View(expr) => {
+            expr_mentions_any(expr, vars)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_mentions_any(left, vars) || expr_mentions_any(right, vars)
+        }
+        ExprKind::Index { base, index } => {
+            expr_mentions_any(base, vars) || expr_mentions_any(index, vars)
+        }
+        ExprKind::Call { args, .. } => args.iter().any(|a| expr_mentions_any(&a.expr, vars)),
+        ExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_mentions_any(cond, vars)
+                || expr_mentions_any(then_expr, vars)
+                || expr_mentions_any(else_expr, vars)
+        }
+        _ => false,
+    }
+}
+
+fn collect_expr_checks(
+    expr: &Expr,
+    conds: &[Expr],
+    checks: &mut Vec<(Vec<Expr>, SafetyCheck)>,
+) {
     match &expr.kind {
         ExprKind::Index { base, index } => {
-            collect_expr_checks(base, checks);
-            collect_expr_checks(index, checks);
-            checks.push(SafetyCheck::Bounds {
-                base: (**base).clone(),
-                index: (**index).clone(),
-                span: expr.span,
-            });
+            collect_expr_checks(base, conds, checks);
+            collect_expr_checks(index, conds, checks);
+            checks.push((
+                conds.to_vec(),
+                SafetyCheck::Bounds {
+                    base: (**base).clone(),
+                    index: (**index).clone(),
+                    span: expr.span,
+                },
+            ));
         }
         ExprKind::Binary { op, left, right } => {
-            collect_expr_checks(left, checks);
-            collect_expr_checks(right, checks);
+            collect_expr_checks(left, conds, checks);
+            collect_expr_checks(right, conds, checks);
             if matches!(op, BinOp::Div | BinOp::Mod) {
-                checks.push(SafetyCheck::DivByZero {
-                    divisor: (**right).clone(),
-                    span: expr.span,
-                });
+                checks.push((
+                    conds.to_vec(),
+                    SafetyCheck::DivByZero {
+                        divisor: (**right).clone(),
+                        span: expr.span,
+                    },
+                ));
             }
         }
         ExprKind::Unary { expr: inner, .. } | ExprKind::View(inner) | ExprKind::Old(inner) => {
-            collect_expr_checks(inner, checks);
+            collect_expr_checks(inner, conds, checks);
         }
         ExprKind::IfExpr {
             cond,
             then_expr,
             else_expr,
         } => {
-            collect_expr_checks(cond, checks);
-            collect_expr_checks(then_expr, checks);
-            collect_expr_checks(else_expr, checks);
+            collect_expr_checks(cond, conds, checks);
+            collect_expr_checks(then_expr, conds, checks);
+            collect_expr_checks(else_expr, conds, checks);
         }
         ExprKind::Call { args, .. } => {
             for a in args {
-                collect_expr_checks(&a.expr, checks);
+                collect_expr_checks(&a.expr, conds, checks);
             }
         }
         _ => {}

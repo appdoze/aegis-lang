@@ -1,0 +1,177 @@
+// AegisStream: High-Throughput Verified Telemetry & Anomaly-Window Engine
+// Demonstrates Blood ergonomics + Rattle formal proofs + Goose #[checkfree]/arena/workers + Aegis sim.
+
+type Threshold = i64 where self >= 1 && self <= 100000
+
+// Kernel 1: Spike & delta anomaly scanner over a contiguous sample stream.
+// Loop invariant proves BOTH `samples[i]` and `samples[i - 1]` are in-bounds -> 0 runtime checks!
+#[checkfree]
+#[verified_binary]
+fn scan_spike_count(samples: [i64], threshold: i64) -> i64
+    requires { threshold >= 1 }
+    ensures  { result >= 0 }
+{
+    let n = len(samples)
+    if n < 2 {
+        return 0
+    }
+    let mut i = 1
+    let mut spikes = 0
+    while i < n
+        invariant { i >= 1 && i <= n && spikes >= 0 }
+    {
+        let prev = samples[i - 1]
+        let curr = samples[i]
+        let delta = curr - prev
+        if delta >= threshold || delta <= -threshold {
+            spikes = spikes + 1
+        }
+        i = i + 1
+    }
+    return spikes
+}
+
+// Kernel 2: 4-tap sliding window weighted checksum (indices i, i+1, i+2, i+3 all proven check-free!)
+#[checkfree]
+#[verified_binary]
+fn rolling_window4_checksum(samples: [i64]) -> i64 {
+    let n = len(samples)
+    let mut acc = 0
+    let mut i = 0
+    while i + 3 < n
+        invariant { i >= 0 && i <= n }
+    {
+        let w = samples[i] + samples[i + 1] * 2 + samples[i + 2] * 3 + samples[i + 3] * 4
+        acc = acc + w
+        i = i + 1
+    }
+    return acc
+}
+
+// Kernel 3: Two-pointer mirrored pair scan (low `lo_i` + high `hi_i` advancing inward).
+// Both `samples[lo_i]` and `samples[hi_i]` are proven strictly within [0, len(samples))!
+#[checkfree]
+#[verified_binary]
+fn symmetric_pair_diff(samples: [i64]) -> i64 {
+    let n = len(samples)
+    if n < 2 {
+        return 0
+    }
+    let mut lo_i = 0
+    let mut hi_i = n - 1
+    let mut acc = 0
+    while lo_i < hi_i
+        invariant { lo_i >= 0 && hi_i < n && lo_i <= hi_i + 1 }
+    {
+        let diff = samples[hi_i] - samples[lo_i]
+        acc = acc + diff
+        lo_i = lo_i + 1
+        hi_i = hi_i - 1
+    }
+    return acc
+}
+
+// Kernel 4: Clamped stream accumulator with O(1) scoped arena for per-batch scratch work
+#[checkfree]
+#[verified_binary]
+fn clamped_sum(samples: [i64], lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+{
+    let n = len(samples)
+    let mut i = 0
+    let mut total = 0
+    while i < n
+        invariant { i >= 0 && i <= n }
+    {
+        arena step_scratch {
+            let v = samples[i]
+            let clamped = if v < lo { lo } else { if v > hi { hi } else { v } }
+            total = total + clamped
+        }
+        i = i + 1
+    }
+    return total
+}
+
+#[verified]
+fn clamp_reading(x: i64, lo: i64, hi: i64) -> i64
+    requires { lo <= hi }
+    ensures  { result >= lo && result <= hi }
+    ensures  { (x < lo ==> result == lo) && (x > hi ==> result == hi) }
+{
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+// Blood-style lifetime-free borrowed view
+fn alert_route(primary: str, fallback: str) -> view str {
+    if len(primary) > 0 {
+        return view primary
+    } else {
+        return view fallback
+    }
+}
+
+// Goose-style isolated worker + Blood-style typed effects for deterministic ingest simulation
+fn ingest_shard_worker(shard: i64) -> i64
+    needs { Net, Clock }
+{
+    let ts = Clock.now()
+    let delivered = Net.send(shard, ts)
+    assert delivered
+    return ts
+}
+
+fn run_resilient_ingest() -> i64
+    needs { Worker, Clock, Rng }
+{
+    let t0 = Clock.now()
+    let mut delivered_shards = 0
+    let mut shard = 0
+    while shard < 4 {
+        let mut ok = Worker.spawn_contained(ingest_shard_worker, shard)
+        if !ok {
+            // Deterministic backoff & contained retry on packet drop
+            let wait = Rng.next(5)
+            Clock.sleep(wait)
+            ok = Worker.spawn_contained(ingest_shard_worker, shard)
+        }
+        if ok {
+            delivered_shards = delivered_shards + 1
+        }
+        shard = shard + 1
+    }
+    let t1 = Clock.now()
+    assert t1 >= t0
+    assert delivered_shards >= 0 && delivered_shards <= 4
+    return delivered_shards
+}
+
+// Built-in BFS state-space model checking for the ingestion CircuitBreaker
+model CircuitBreaker {
+    state {
+        open: bool = false,
+        failures: i64 = 0,
+        traffic_allowed: bool = true,
+    }
+    action record_failure when { !open && failures < 3 } {
+        failures = failures + 1
+        if failures == 3 {
+            open = true
+            traffic_allowed = false
+        }
+    }
+    action record_success when { !open } {
+        failures = 0
+        traffic_allowed = true
+    }
+    action reset_breaker when { open } {
+        open = false
+        failures = 0
+        traffic_allowed = true
+    }
+    invariant { !(open && traffic_allowed) }
+    invariant { failures >= 0 && failures <= 3 }
+    invariant { open ==> failures == 3 }
+}
