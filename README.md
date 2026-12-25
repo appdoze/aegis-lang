@@ -178,11 +178,28 @@ aegis/
 
 ---
 
+## Benchmarks & Honest Limits (`AegisStream`)
+
+We built a real telemetry/analytics app ([apps/aegis_stream](apps/aegis_stream)) in Aegis and benchmarked it head-to-head against **idiomatic Safe Rust** on **20 million `i64` samples (~152 MB)** compiled with `rustc -C opt-level=3 -C target-cpu=native` (bit-identical outputs verified, 3 independent runs):
+
+| Kernel (20M `i64`s / 152 MB) | Safe Rust | **Aegis** | Speedup | Why |
+| :--- | :--- | :--- | :--- | :--- |
+| `symmetric_pair_diff` *(2-ptr `lo_i`/`hi_i`)* | `11.8–13.3 ms` | **`8.2–9.1 ms`** | **1.44×–1.52×** | Aegis proves & elides both converging bounds checks; LLVM keeps Safe Rust's. |
+| `rolling_window4_checksum` *(4-tap `i..i+3`)* | `13.7–18.7 ms` | **`13.9–14.7 ms`** | **0.98×–1.27×** | 4 proven-elided accesses + SCEV-friendly `usize` lowering. |
+| `scan_spike_count` *(2-idx delta)* | `12.2–14.0 ms` | **`13.0–14.3 ms`** | **0.85×–1.07×** | Tie (branch / memory-bandwidth bound). |
+| `clamped_sum` *(1-idx + `arena`)* | `9.3–12.7 ms` | **`9.7–12.8 ms`** | **0.92×–1.00×** | Tie (LLVM already auto-elides simple `0..n` checks in Safe Rust). |
+
+See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for a candid breakdown of what Aegis **cannot** do yet, its current Trusted Computing Base (TCB), and why it is not ready for production.
+
+---
+
 ## Documentation
 
 - [Architecture Specification](docs/ARCHITECTURE.md)
 - [Language Guide](docs/LANGUAGE_GUIDE.md)
 - [AI Agent & MCP Workflow Guide](docs/AGENT_WORKFLOW.md)
+- [**Limitations & Trust Boundaries**](docs/LIMITATIONS.md)
+- [**Ideas & Future Research Directions**](docs/IDEAS_AND_ROADMAP.md)
 - [Agent Skill Instructions (`AGENTS.md`)](AGENTS.md)
 - [Contributing Guide](CONTRIBUTING.md)
 
