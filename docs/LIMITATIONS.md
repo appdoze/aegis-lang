@@ -1,6 +1,6 @@
 # Aegis Limitations & Honest Trust Boundaries
 
-> **Status Warning:** Aegis (`v0.2.x`) is an **early research prototype**, not a production programming language. Do **not** ship security-critical, cryptographic, or untrusted-input production systems on it yet.
+> **Status Warning:** Aegis (`v0.3.0`) is an **early research prototype**, not a production programming language. Do **not** ship security-critical, cryptographic, or untrusted-input production systems on it yet.
 
 Like Rattle's candid Threat Model and Goose's Limitations section, this document records every real constraint, unverified boundary, and performance caveat observed in Aegis today.
 
@@ -8,23 +8,20 @@ Like Rattle's candid Threat Model and Goose's Limitations section, this document
 
 ## 1. Language & Type-System Limitations
 
-- **No generics or traits yet:** Functions and structs are monomorphic (`i64`, `u64`, `bool`, `str`, `[T]`, `view T`, and refinement aliases).
-- **No user-defined algebraic enums (`enum`) or pattern matching (`match`) yet:** Only `struct`, `type ... where ...`, `if`/`else`, `while`, `arena`, and `model` blocks are supported.
-- **No mutable slice writes (`buf[i] = v`) or dynamic growable arrays (`Vec`) yet:** Slices `[T]` are currently read-only inputs for verified kernels.
+- **Basic generics & trait checking:** `v0.3.0` parses and lowers generic `<T, U>` structs/functions, `trait` definitions, `impl` blocks, `enum` / `#[packed_enum]` with exhaustive `match`, `mut [T]` slices, bit-exact endian types, and `import "mod.ag"` multi-file loading—however full trait-bound resolution, associated types, and whole-program type inference are still simplified (Rust's `rustc` performs final monomorphization type-checking on lowered output).
 - **No closures, function pointers, or `async`/`await`:** Concurrency is modeled via typed effects (`needs { Worker, Net, Clock, Rng }`) and isolated `Worker.spawn_contained(...)`.
-- **Single-file compilation units:** Multi-file module resolution and package management are not implemented yet.
+- **No package registry / build graph yet:** Multi-file `import "mod.ag"` resolves local relative files recursively with cycle detection, but there is no external package manager yet.
 
 ---
 
 ## 2. Verification & Solver Limitations
 
-- **Linear difference logic only in the built-in solver:** The zero-dependency solver (`src/kernel.rs` + `src/verifier.rs`) uses Bellman-Ford negative-cycle detection over integer difference constraints (`u - v <= c`) plus Hoare-logic loop-invariant induction. It **cannot** natively prove:
-  - Nonlinear arithmetic (`x * y`, `x / y` algebraic identities beyond divisor-non-zero)
-  - Bitwise / bitvector operations (`&`, `|`, `^`, shifts)
+- **Offline solver scope (`src/kernel.rs` + `src/verifier.rs`):** The zero-dependency kernel now combines Bellman-Ford difference logic (`u - v <= c`), multi-variable interval arithmetic, known-bits bitvector bounds (`x & mask`, `word[hi..lo]`, shifts), exact 1–3 variable Linear-MBA minterm equivalence over $\mathbb{Z}_{2^{64}}$, and Hoare-logic loop invariants (with automatic synthesis for standard counter/bounds loops). It **cannot** natively prove:
+  - General arbitrary-degree nonlinear polynomial algebra or >3-variable MBA identities
   - Quantified array properties (`forall i. arr[i] <= arr[i + 1]`)
-  - Heap / pointer aliasing or separation logic
-  - *(Workaround today: `aegis build --emit-smt` exports standard `.smt2` obligations for external Z3/CVC5 checking, though automatic Z3 invocation is planned for v0.3.)*
-- **Manual loop invariants required:** In L2/L3 `while` loops, you (or an AI agent) must write an explicit `invariant { ... }` clause; Aegis does not synthesize loop invariants automatically yet.
+  - Complex heap / pointer aliasing or separation logic
+  - *(Workaround today: `aegis build --emit-smt` exports standard `.smt2` obligations—including `bvand`/`bvxor`/`extract`—for external Z3/CVC5 cross-checking.)*
+- **Heuristic loop-invariant synthesis:** `aegis synth-invariant` automatically synthesizes standard counter/bounds invariants (`while i < n`), while complex multi-pointer or non-monotonic invariants still benefit from explicit `invariant { ... }` annotations.
 - **Bounded model checking:** Built-in BFS model checking (`model { ... }`) caps exploration at `4,096` states—ideal for small protocol state machines (`Airlock`, `CircuitBreaker`), not huge unbounded state spaces.
 - **Mutation auditor scope:** `aegis audit-spec` currently tests a fixed set of adversarial mutants (constant returns, parameter passthrough, branch swaps, `+1` off-by-one). Passing 100% of mutants is strong evidence against hollow contracts, *not* a mathematical proof of specification completeness.
 
@@ -39,7 +36,7 @@ Even when `trust.json` reports `all_verified: true` and `axioms_used: 0`, the fo
 3. **Human/Auditor Specifications (`.spec.ag`):** A formal proof only proves the code matches the spec—if the spec itself misunderstands business intent, the bug will be faithfully proved.
 4. **FFI Seams (`extern "rust"`):** External crates/functions are opaque to the verifier. Aegis tracks them transparently in `trust.json`'s `extern_seams` list, but does not verify their internals.
 5. **Resource exhaustion & integer overflow:** Proofs do not currently eliminate stack overflow, OOM, or signed 64-bit wraparound in release arithmetic unless explicitly bounded by contracts.
-6. **Effect shims in native codegen:** Native `aegis build` currently emits stub shims for simulated effects (`Clock`, `Net`, `Rng`, `Fs`)—real OS effect handlers are not wired into `codegen.rs` yet (`aegis sim` runs the full deterministic effect VM).
+6. **Effect lowering coverage:** `v0.3.0` wires real Rust `std` OS handlers for `Clock`, `Fs`, `Rng`, and `Worker`, while `Net`/`Proc`/`Sql` still require custom host shims or `extern "rust"` bindings (`aegis sim` runs the full deterministic effect VM).
 
 ---
 

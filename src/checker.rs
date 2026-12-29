@@ -30,6 +30,7 @@ pub struct ExternSeamInfo {
 pub fn check_l0_l1(prog: &Program) -> CheckSummary {
     let mut diagnostics = Vec::new();
     let mut refinements = BTreeMap::new();
+    let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut fn_effects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut fn_sigs: BTreeMap<String, (Vec<Param>, TypeExpr)> = BTreeMap::new();
     let mut extern_seams = Vec::new();
@@ -39,9 +40,21 @@ pub fn check_l0_l1(prog: &Program) -> CheckSummary {
             Item::TypeAlias(ta) => {
                 refinements.insert(ta.name.clone(), ta.clone());
             }
+            Item::EnumDef(ed) => {
+                enums.insert(
+                    ed.name.clone(),
+                    ed.variants.iter().map(|v| v.name.clone()).collect(),
+                );
+            }
             Item::Function(f) => {
                 fn_effects.insert(f.name.clone(), f.effects.clone());
                 fn_sigs.insert(f.name.clone(), (f.params.clone(), f.ret_ty.clone()));
+            }
+            Item::ImplBlock(ib) => {
+                for m in &ib.methods {
+                    fn_effects.insert(m.name.clone(), m.effects.clone());
+                    fn_sigs.insert(m.name.clone(), (m.params.clone(), m.ret_ty.clone()));
+                }
             }
             Item::ExternFn(ef) => {
                 fn_effects.insert(ef.name.clone(), ef.effects.clone());
@@ -59,14 +72,30 @@ pub fn check_l0_l1(prog: &Program) -> CheckSummary {
 
     // L0 + L1 function checks
     for item in &prog.items {
-        if let Item::Function(f) = item {
-            check_function_origin_and_effects(
-                f,
-                &fn_effects,
-                &fn_sigs,
-                &refinements,
-                &mut diagnostics,
-            );
+        match item {
+            Item::Function(f) => {
+                check_function_origin_and_effects(
+                    f,
+                    &fn_effects,
+                    &fn_sigs,
+                    &refinements,
+                    &enums,
+                    &mut diagnostics,
+                );
+            }
+            Item::ImplBlock(ib) => {
+                for m in &ib.methods {
+                    check_function_origin_and_effects(
+                        m,
+                        &fn_effects,
+                        &fn_sigs,
+                        &refinements,
+                        &enums,
+                        &mut diagnostics,
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -96,6 +125,7 @@ struct VarInfo {
     borrows_from: BTreeSet<String>,
     is_param: bool,
     arena_depth: usize,
+    is_untrusted: bool,
 }
 
 fn check_function_origin_and_effects(
@@ -103,22 +133,41 @@ fn check_function_origin_and_effects(
     fn_effects: &BTreeMap<String, BTreeSet<String>>,
     fn_sigs: &BTreeMap<String, (Vec<Param>, TypeExpr)>,
     refinements: &BTreeMap<String, TypeAlias>,
+    enums: &BTreeMap<String, Vec<String>>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    // Check contradiction if same effect is both required and forbidden (`needs { FsWrite, !FsWrite }`)
+    for forb in &f.forbidden_effects {
+        if f.effects.contains(forb) {
+            diags.push(
+                Diagnostic::error(
+                    "E_FORBIDDEN_EFFECT",
+                    "L0",
+                    f.span,
+                    format!("function '{}' both requires and forbids effect '{}'", f.name, forb),
+                )
+                .with_fn(&f.name),
+            );
+        }
+    }
+
     let mut env: BTreeMap<String, VarInfo> = BTreeMap::new();
     for p in &f.params {
         let mut borrows_from = BTreeSet::new();
         if matches!(p.ty, TypeExpr::View(_)) {
             borrows_from.insert(p.name.clone());
         }
+        let is_mut = p.mode == ParamMode::Mut || matches!(p.ty, TypeExpr::MutSlice(_));
+        let is_untrusted = matches!(p.ty, TypeExpr::Untrusted(_));
         env.insert(
             p.name.clone(),
             VarInfo {
-                mutable: p.mode == ParamMode::Mut,
+                mutable: is_mut,
                 moved_at: None,
                 borrows_from,
                 is_param: true,
                 arena_depth: 0,
+                is_untrusted,
             },
         );
     }
@@ -131,15 +180,55 @@ fn check_function_origin_and_effects(
         fn_effects,
         fn_sigs,
         refinements,
+        enums,
         diags,
     );
 }
 
-fn active_viewers(env: &BTreeMap<String, VarInfo>, target: &str) -> Vec<String> {
-    env.iter()
-        .filter(|(k, v)| k.as_str() != target && v.moved_at.is_none() && v.borrows_from.contains(target))
-        .map(|(k, _)| k.clone())
-        .collect()
+fn is_sanitizer_fn(name: &str) -> bool {
+    name.starts_with("sanitize")
+        || matches!(
+            name,
+            "trust_framed" | "validate_path" | "parameterize_sql" | "escape_html"
+        )
+}
+
+fn expr_is_untrusted(expr: &Expr, env: &BTreeMap<String, VarInfo>, fn_sigs: &BTreeMap<String, (Vec<Param>, TypeExpr)>) -> bool {
+    match &expr.kind {
+        ExprKind::Var(name) | ExprKind::Move(name) => {
+            env.get(name).map(|v| v.is_untrusted).unwrap_or(false)
+        }
+        ExprKind::View(inner) | ExprKind::Old(inner) | ExprKind::Unary { expr: inner, .. } => {
+            expr_is_untrusted(inner, env, fn_sigs)
+        }
+        ExprKind::Index { base, index } => {
+            expr_is_untrusted(base, env, fn_sigs) || expr_is_untrusted(index, env, fn_sigs)
+        }
+        ExprKind::BitSlice { base, .. } | ExprKind::Field { base, .. } => {
+            expr_is_untrusted(base, env, fn_sigs)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_is_untrusted(left, env, fn_sigs) || expr_is_untrusted(right, env, fn_sigs)
+        }
+        ExprKind::IfExpr { cond, then_expr, else_expr } => {
+            expr_is_untrusted(cond, env, fn_sigs)
+                || expr_is_untrusted(then_expr, env, fn_sigs)
+                || expr_is_untrusted(else_expr, env, fn_sigs)
+        }
+        ExprKind::EffectCall { effect, op, .. } => {
+            matches!((effect.as_str(), op.as_str()), ("Fs", "read") | ("Fs", "read_bytes") | ("Net", "recv"))
+        }
+        ExprKind::Call { callee, args } => {
+            if is_sanitizer_fn(callee) {
+                return false;
+            }
+            if fn_sigs.get(callee).map(|(_, r)| matches!(r, TypeExpr::Untrusted(_))).unwrap_or(false) {
+                return true;
+            }
+            args.iter().any(|a| expr_is_untrusted(&a.expr, env, fn_sigs))
+        }
+        _ => false,
+    }
 }
 
 fn check_block(
@@ -150,6 +239,7 @@ fn check_block(
     fn_effects: &BTreeMap<String, BTreeSet<String>>,
     fn_sigs: &BTreeMap<String, (Vec<Param>, TypeExpr)>,
     refinements: &BTreeMap<String, TypeAlias>,
+    enums: &BTreeMap<String, Vec<String>>,
     diags: &mut Vec<Diagnostic>,
 ) {
     for stmt in stmts {
@@ -162,6 +252,8 @@ fn check_block(
                 span,
             } => {
                 let origins = check_expr(f, value, env, fn_effects, fn_sigs, refinements, diags);
+                let is_untrusted = matches!(ty, Some(TypeExpr::Untrusted(_)))
+                    || expr_is_untrusted(value, env, fn_sigs);
                 // L1 static refinement check for constant literals
                 if let Some(TypeExpr::Named(tname)) = ty {
                     if let Some(ta) = refinements.get(tname) {
@@ -174,13 +266,115 @@ fn check_block(
                 env.insert(
                     name.clone(),
                     VarInfo {
-                        mutable: *mutable,
+                        mutable: *mutable || matches!(ty, Some(TypeExpr::MutSlice(_))),
                         moved_at: None,
                         borrows_from: if is_view { origins } else { BTreeSet::new() },
                         is_param: false,
                         arena_depth,
+                        is_untrusted,
                     },
                 );
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                span,
+            } => {
+                check_expr(f, index, env, fn_effects, fn_sigs, refinements, diags);
+                check_expr(f, value, env, fn_effects, fn_sigs, refinements, diags);
+                let viewers = active_viewers(env, target);
+                if !viewers.is_empty() {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_MUTATE_WHILE_VIEWED",
+                            "L0",
+                            *span,
+                            format!(
+                                "cannot mutate slice '{}' while active view(s) [{}] borrow it",
+                                target,
+                                viewers.join(", ")
+                            ),
+                        )
+                        .with_fn(&f.name),
+                    );
+                }
+                if let Some(info) = env.get(target) {
+                    if !info.mutable {
+                        diags.push(
+                            Diagnostic::error(
+                                "E_IMMUTABLE_SLICE_WRITE",
+                                "L0",
+                                *span,
+                                format!("cannot write element of immutable slice '{}'", target),
+                            )
+                            .with_fn(&f.name)
+                            .with_hint(format!("declare parameter as `mut {}: mut [u8]` or `let mut {}`", target, target)),
+                        );
+                    }
+                }
+            }
+            Stmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                check_expr(f, scrutinee, env, fn_effects, fn_sigs, refinements, diags);
+                let mut has_wildcard = false;
+                let mut matched_enum: Option<String> = None;
+                let mut covered_variants: BTreeSet<String> = BTreeSet::new();
+                for arm in arms {
+                    let mut arm_env = env.clone();
+                    match &arm.pattern {
+                        Pattern::Wildcard => has_wildcard = true,
+                        Pattern::Variant { enum_name, variant, bindings } => {
+                            matched_enum = Some(enum_name.clone());
+                            covered_variants.insert(variant.clone());
+                            for b in bindings {
+                                arm_env.insert(
+                                    b.clone(),
+                                    VarInfo {
+                                        mutable: false,
+                                        moved_at: None,
+                                        borrows_from: BTreeSet::new(),
+                                        is_param: false,
+                                        arena_depth,
+                                        is_untrusted: false,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    check_block(f, &arm.body, &mut arm_env, arena_depth, fn_effects, fn_sigs, refinements, enums, diags);
+                }
+                if !has_wildcard {
+                    if let Some(ename) = matched_enum {
+                        if let Some(all_vars) = enums.get(&ename) {
+                            let missing: Vec<&String> = all_vars
+                                .iter()
+                                .filter(|v| !covered_variants.contains(*v))
+                                .collect();
+                            if !missing.is_empty() {
+                                let ms: Vec<String> = missing.iter().map(|v| format!("{}::{}", ename, v)).collect();
+                                diags.push(
+                                    Diagnostic::error(
+                                        "E_NON_EXHAUSTIVE_MATCH",
+                                        "L0",
+                                        *span,
+                                        format!(
+                                            "non-exhaustive match on enum '{}': missing variant(s) [{}]",
+                                            ename,
+                                            ms.join(", ")
+                                        ),
+                                    )
+                                    .with_fn(&f.name)
+                                    .with_hint("handle all enum variants or add a `_ => ...` wildcard arm"),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             Stmt::Assign {
                 target,
@@ -257,8 +451,8 @@ fn check_block(
                 check_expr(f, cond, env, fn_effects, fn_sigs, refinements, diags);
                 let mut then_env = env.clone();
                 let mut else_env = env.clone();
-                check_block(f, then_body, &mut then_env, arena_depth, fn_effects, fn_sigs, refinements, diags);
-                check_block(f, else_body, &mut else_env, arena_depth, fn_effects, fn_sigs, refinements, diags);
+                check_block(f, then_body, &mut then_env, arena_depth, fn_effects, fn_sigs, refinements, enums, diags);
+                check_block(f, else_body, &mut else_env, arena_depth, fn_effects, fn_sigs, refinements, enums, diags);
                 // Conservative merge: if moved in either branch, mark moved
                 for (k, info) in env.iter_mut() {
                     let m1 = then_env.get(k).and_then(|v| v.moved_at);
@@ -279,7 +473,7 @@ fn check_block(
                     check_expr(f, inv, env, fn_effects, fn_sigs, refinements, diags);
                 }
                 let mut loop_env = env.clone();
-                check_block(f, body, &mut loop_env, arena_depth, fn_effects, fn_sigs, refinements, diags);
+                check_block(f, body, &mut loop_env, arena_depth, fn_effects, fn_sigs, refinements, enums, diags);
             }
             Stmt::Arena { body, .. } => {
                 // Scoped data-stack arena (Goose-inspired): allocations live only within `arena_depth + 1`
@@ -292,6 +486,7 @@ fn check_block(
                     fn_effects,
                     fn_sigs,
                     refinements,
+                    enums,
                     diags,
                 );
                 // Propagate moves of outer variables back to outer env, while dropping arena-local bindings in O(1)
@@ -351,6 +546,15 @@ fn check_block(
             }
         }
     }
+}
+
+fn active_viewers(env: &BTreeMap<String, VarInfo>, target: &str) -> Vec<String> {
+    env.iter()
+        .filter(|(k, v)| {
+            k.as_str() != target && v.moved_at.is_none() && v.borrows_from.contains(target)
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
 }
 
 fn expr_returns_view(expr: &Expr, fn_sigs: &BTreeMap<String, (Vec<Param>, TypeExpr)>) -> bool {
@@ -473,7 +677,7 @@ fn check_expr(
             ));
             check_expr(f, index, env, fn_effects, fn_sigs, refinements, diags);
         }
-        ExprKind::Field { base, .. } => {
+        ExprKind::BitSlice { base, .. } | ExprKind::Field { base, .. } => {
             origins.extend(check_expr(
                 f,
                 base,
@@ -483,6 +687,11 @@ fn check_expr(
                 refinements,
                 diags,
             ));
+        }
+        ExprKind::EnumVariant { args, .. } => {
+            for a in args {
+                check_expr(f, a, env, fn_effects, fn_sigs, refinements, diags);
+            }
         }
         ExprKind::Unary { expr: inner, .. } => {
             check_expr(f, inner, env, fn_effects, fn_sigs, refinements, diags);
@@ -517,8 +726,34 @@ fn check_expr(
             ));
         }
         ExprKind::EffectCall { effect, op, args } => {
+            let is_sensitive_sink = matches!(
+                (effect.as_str(), op.as_str()),
+                ("Proc", "spawn")
+                    | ("Proc", "exec")
+                    | ("Fs", "write")
+                    | ("Fs", "write_atomic")
+                    | ("Net", "send")
+                    | ("Sql", "query")
+            );
             for (idx, a) in args.iter().enumerate() {
                 check_expr(f, a, env, fn_effects, fn_sigs, refinements, diags);
+                if is_sensitive_sink && expr_is_untrusted(a, env, fn_sigs) {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_UNTRUSTED_SINK",
+                            "L0",
+                            a.span,
+                            format!(
+                                "untrusted tainted value `{}` cannot flow into sensitive effect '{}.{}' without sanitization",
+                                a.pretty(),
+                                effect,
+                                op
+                            ),
+                        )
+                        .with_fn(&f.name)
+                        .with_hint("pass through `sanitize(...)`, `validate_path(...)`, or `parameterize_sql(...)` first"),
+                    );
+                }
                 // Goose-inspired share-nothing worker isolation: no `view` references may cross worker boundary
                 if effect == "Worker" && op == "spawn_contained" && idx >= 1 {
                     let is_shared_view = matches!(a.kind, ExprKind::View(_))
@@ -546,7 +781,30 @@ fn check_expr(
                     }
                 }
             }
-            if !f.effects.contains(effect) {
+            // Check negative/forbidden effects (`!FsWrite`, `!Net`, etc.)
+            let write_alias = effect == "Fs" && (op == "write" || op == "write_atomic");
+            if f.forbidden_effects.contains(effect) || (write_alias && f.forbidden_effects.contains("FsWrite")) {
+                diags.push(
+                    Diagnostic::error(
+                        "E_FORBIDDEN_EFFECT",
+                        "L0",
+                        expr.span,
+                        format!(
+                            "function '{}' forbids effect '{}' via `!{}` in `needs`, but executes '{}.{}'",
+                            f.name,
+                            if write_alias && f.forbidden_effects.contains("FsWrite") { "FsWrite" } else { effect.as_str() },
+                            if write_alias && f.forbidden_effects.contains("FsWrite") { "FsWrite" } else { effect.as_str() },
+                            effect,
+                            op
+                        ),
+                    )
+                    .with_fn(&f.name),
+                );
+            }
+            let has_effect = f.effects.contains(effect)
+                || (effect == "Fs" && (op == "read" || op == "read_bytes") && f.effects.contains("FsRead"))
+                || (write_alias && f.effects.contains("FsWrite"));
+            if !has_effect {
                 diags.push(
                     Diagnostic::error(
                         "E_EFFECT_VIOLATION",
@@ -613,10 +871,23 @@ fn check_expr(
                 }
             }
 
-            // Transitive effect check
+            // Transitive effect check (including forbidden `!Eff`)
             if let Some(callee_effs) = fn_effects.get(callee) {
                 for eff in callee_effs {
-                    if !f.effects.contains(eff) {
+                    if f.forbidden_effects.contains(eff) {
+                        diags.push(
+                            Diagnostic::error(
+                                "E_FORBIDDEN_EFFECT",
+                                "L0",
+                                expr.span,
+                                format!(
+                                    "calling '{}' requires effect '{}' which is explicitly forbidden (`!{}`) on '{}'",
+                                    callee, eff, eff, f.name
+                                ),
+                            )
+                            .with_fn(&f.name),
+                        );
+                    } else if !f.effects.contains(eff) {
                         diags.push(
                             Diagnostic::error(
                                 "E_EFFECT_VIOLATION",
@@ -728,7 +999,16 @@ pub fn eval_expr_pure(expr: &Expr, env: &BTreeMap<String, EvalVal>) -> Option<Ev
         }
         ExprKind::Unary { op, expr } => match (op, eval_expr_pure(expr, env)?) {
             (UnOp::Neg, EvalVal::Int(n)) => n.checked_neg().map(EvalVal::Int),
+            (UnOp::BitNot, EvalVal::Int(n)) => Some(EvalVal::Int(!n)),
             (UnOp::Not, EvalVal::Bool(b)) => Some(EvalVal::Bool(!b)),
+            _ => None,
+        },
+        ExprKind::BitSlice { base, hi, lo } => match eval_expr_pure(base, env)? {
+            EvalVal::Int(v) => {
+                let width = (hi - lo + 1) as u32;
+                let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+                Some(EvalVal::Int((((v as u64) >> (*lo as u32)) & mask) as i64))
+            }
             _ => None,
         },
         ExprKind::Binary { op, left, right } => {
@@ -738,6 +1018,14 @@ pub fn eval_expr_pure(expr: &Expr, env: &BTreeMap<String, EvalVal>) -> Option<Ev
                 (BinOp::Add, EvalVal::Int(a), EvalVal::Int(b)) => a.checked_add(b).map(EvalVal::Int),
                 (BinOp::Sub, EvalVal::Int(a), EvalVal::Int(b)) => a.checked_sub(b).map(EvalVal::Int),
                 (BinOp::Mul, EvalVal::Int(a), EvalVal::Int(b)) => a.checked_mul(b).map(EvalVal::Int),
+                (BinOp::WrapAdd, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(a.wrapping_add(b))),
+                (BinOp::WrapSub, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(a.wrapping_sub(b))),
+                (BinOp::WrapMul, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(a.wrapping_mul(b))),
+                (BinOp::BitAnd, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(a & b)),
+                (BinOp::BitOr, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(a | b)),
+                (BinOp::BitXor, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(a ^ b)),
+                (BinOp::Shl, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(a.wrapping_shl((b & 63) as u32))),
+                (BinOp::Shr, EvalVal::Int(a), EvalVal::Int(b)) => Some(EvalVal::Int(((a as u64).wrapping_shr((b & 63) as u32)) as i64)),
                 (BinOp::Div, EvalVal::Int(a), EvalVal::Int(b)) => {
                     if b == 0 {
                         None

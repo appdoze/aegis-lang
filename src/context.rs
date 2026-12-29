@@ -170,7 +170,16 @@ fn collect_named_types(ty: &TypeExpr, out: &mut BTreeSet<String>) {
         TypeExpr::Named(n) => {
             out.insert(n.clone());
         }
-        TypeExpr::View(inner) | TypeExpr::Slice(inner) => collect_named_types(inner, out),
+        TypeExpr::View(inner)
+        | TypeExpr::Slice(inner)
+        | TypeExpr::MutSlice(inner)
+        | TypeExpr::Untrusted(inner) => collect_named_types(inner, out),
+        TypeExpr::Generic(name, args) => {
+            out.insert(name.clone());
+            for a in args {
+                collect_named_types(a, out);
+            }
+        }
         _ => {}
     }
 }
@@ -181,6 +190,10 @@ fn collect_callees_block(stmts: &[Stmt], out: &mut BTreeSet<String>) {
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::ExprStmt { expr: value, .. } => collect_callees_expr(value, out),
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_callees_expr(index, out);
+                collect_callees_expr(value, out);
+            }
             Stmt::Return { value: Some(v), .. } => collect_callees_expr(v, out),
             Stmt::If {
                 cond,
@@ -191,6 +204,14 @@ fn collect_callees_block(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 collect_callees_expr(cond, out);
                 collect_callees_block(then_body, out);
                 collect_callees_block(else_body, out);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                collect_callees_expr(scrutinee, out);
+                for arm in arms {
+                    collect_callees_block(&arm.body, out);
+                }
             }
             Stmt::While { cond, body, .. } => {
                 collect_callees_expr(cond, out);

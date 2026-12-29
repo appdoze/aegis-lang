@@ -1,0 +1,79 @@
+// Aegis v0.3.0 Showcase: Verified Zero-Copy Binary Analysis & Patching Kernel
+// Demonstrates: #[layout_binary] endian structs, #[packed_enum] + exhaustive match,
+// bit-exact integers & bit-slicing, offline QF_BV bitvector bounds elision & Linear-MBA
+// proof, mut [u8] in-place writes with auto-synthesized loop invariants, Untrusted<T>
+// taint firewall, and negative capability locks (`!FsWrite`).
+
+#[layout_binary]
+struct MiniPeHeader {
+    magic: u16le,
+    machine: u16le,
+    entry_rva: u32le,
+    image_base: u64le,
+}
+
+#[packed_enum]
+enum Op {
+    Nop,
+    Add,
+    Xor,
+    Halt,
+}
+
+fn op_cost(op: Op) -> i64 {
+    match op {
+        Op::Nop => { return 0 }
+        Op::Add => { return 1 }
+        Op::Xor => { return 1 }
+        Op::Halt => { return 4 }
+    }
+}
+
+// Offline QF_BV Bitvector Theory proves 0 <= (b & 0xFF) <= 255 and
+// 0 <= insn[31..24] <= 255 statically -> ZERO runtime bounds checks!
+#[checkfree]
+#[verified_binary]
+fn decode_sbox_and_opcode(sbox: [i64], b: i64, insn: i64) -> i64
+    requires { len(sbox) == 256 }
+{
+    let low_byte = b & 0xFF
+    let opcode = insn[31..24]
+    let x = sbox[low_byte]
+    let y = sbox[opcode]
+    return x ^ y
+}
+
+// In-place mutable slice XOR patcher — NO manual `invariant { ... }` required!
+// Aegis v0.3.0 automatically synthesizes `i >= 0 && i <= n` and elides `buf[i]` bounds checks.
+#[checkfree]
+#[verified_binary]
+fn xor_patch_in_place(buf: mut [i64], key: i64) -> i64 {
+    let n = len(buf)
+    let mut i = 0
+    while i < n {
+        let cur = buf[i]
+        buf[i] = cur ^ key
+        i = i + 1
+    }
+    return n
+}
+
+// Built-in Linear-MBA equivalence prover verifies obfuscated identities offline!
+#[verified]
+fn mba_add_identity(a: i64, b: i64) -> i64
+    ensures { result == a + b }
+{
+    return (a ^ b) + 2 * (a & b)
+}
+
+// Read-only inspector locked against writes (`!FsWrite`) with explicit Fuel/Alloc budgets
+// and Untrusted<str> taint sanitization before reaching any sensitive sink.
+fn inspect_sample(raw_path: Untrusted<str>) -> i64
+    needs { FsRead, !FsWrite, Fuel(10000), Alloc(65536) }
+{
+    let safe_path = sanitize_path(raw_path)
+    arena scratch {
+        let _data = Fs.read(safe_path)
+    }
+    return 1
+}

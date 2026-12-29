@@ -1,7 +1,9 @@
+use aegis::cache::ProofCache;
 use aegis::mcp::run_mcp_stdio;
 use aegis::sim::SimConfig;
 use aegis::{
-    run_audit_source, run_build_source, run_check_source, run_context_source, run_sim_source,
+    run_audit_source, run_build_file, run_check_file, run_context_source, run_sim_source,
+    run_synth_invariants_source,
 };
 use std::env;
 use std::fs;
@@ -20,6 +22,8 @@ fn main() {
         "audit-spec" => cmd_audit(&args[2..]),
         "context" => cmd_context(&args[2..]),
         "sim" => cmd_sim(&args[2..]),
+        "synth-invariant" => cmd_synth_invariant(&args[2..]),
+        "cache" => cmd_cache(&args[2..]),
         "build" => cmd_build(&args[2..]),
         "mcp" => {
             if let Err(e) = run_mcp_stdio() {
@@ -35,13 +39,15 @@ fn main() {
 }
 
 fn print_usage() {
-    eprintln!("Aegis AI-Native Verified Systems Compiler (v0.2.0)");
+    eprintln!("Aegis AI-Native Verified Systems Compiler (v0.3.0)");
     eprintln!("Usage:");
-    eprintln!("  aegis check <file.ag> [--spec <file.spec.ag>] [--impl-only] [--bce-lines] [--json]");
+    eprintln!("  aegis check <file.ag> [--spec <file.spec.ag>] [--impl-only] [--bce-lines] [--no-cache] [--json]");
     eprintln!("  aegis audit-spec <file.ag> [--json]");
     eprintln!("  aegis context <file.ag> --fn <name> [--json]");
     eprintln!("  aegis sim <file.ag> --fn <name> [--seeds N] [--seed 0xHEX] [--fault-drop P] [--json]");
-    eprintln!("  aegis build <file.ag> --out <dir> [--spec <file.spec.ag>] [--impl-only] [--emit-smt]");
+    eprintln!("  aegis synth-invariant <file.ag> [--json]");
+    eprintln!("  aegis cache [stats|clear] [--json]");
+    eprintln!("  aegis build <file.ag> --out <dir> [--spec <file.spec.ag>] [--impl-only] [--emit-smt] [--no-cache]");
     eprintln!("  aegis mcp");
 }
 
@@ -61,6 +67,7 @@ fn cmd_check(args: &[String]) {
     let mut spec_file: Option<String> = None;
     let mut impl_only = false;
     let mut bce_lines = false;
+    let mut no_cache = false;
     let mut json_mode = false;
 
     let mut i = 1;
@@ -78,6 +85,10 @@ fn cmd_check(args: &[String]) {
                 bce_lines = true;
                 i += 1;
             }
+            "--no-cache" => {
+                no_cache = true;
+                i += 1;
+            }
             "--json" => {
                 json_mode = true;
                 i += 1;
@@ -86,9 +97,18 @@ fn cmd_check(args: &[String]) {
         }
     }
 
-    let src = read_text(file);
-    let spec_src = spec_file.as_deref().map(read_text);
-    let outcome = run_check_source(&src, spec_src.as_deref(), impl_only);
+    let default_cache = ProofCache::default_path();
+    let cache_opt = if no_cache {
+        None
+    } else {
+        Some(default_cache.as_path())
+    };
+    let outcome = run_check_file(
+        Path::new(file),
+        spec_file.as_deref().map(Path::new),
+        impl_only,
+        cache_opt,
+    );
 
     if json_mode {
         println!("{}", outcome.to_json().to_string_pretty());
@@ -292,6 +312,7 @@ fn cmd_build(args: &[String]) {
     let mut spec_file: Option<String> = None;
     let mut impl_only = false;
     let mut emit_smt = false;
+    let mut no_cache = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -312,14 +333,27 @@ fn cmd_build(args: &[String]) {
                 emit_smt = true;
                 i += 1;
             }
+            "--no-cache" => {
+                no_cache = true;
+                i += 1;
+            }
             _ => i += 1,
         }
     }
 
-    let src = read_text(file);
-    let spec_src = spec_file.as_deref().map(read_text);
+    let default_cache = ProofCache::default_path();
+    let cache_opt = if no_cache {
+        None
+    } else {
+        Some(default_cache.as_path())
+    };
 
-    match run_build_source(&src, spec_src.as_deref(), impl_only) {
+    match run_build_file(
+        Path::new(file),
+        spec_file.as_deref().map(Path::new),
+        impl_only,
+        cache_opt,
+    ) {
         Ok((rust_code, receipt, smt2_map)) => {
             fs::create_dir_all(&out_dir).expect("create output dir");
             let rs_path = Path::new(&out_dir).join("generated.rs");
@@ -345,6 +379,75 @@ fn cmd_build(args: &[String]) {
                 eprintln!("{}", d);
             }
             process::exit(1);
+        }
+    }
+}
+
+fn cmd_synth_invariant(args: &[String]) {
+    if args.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+    let file = &args[0];
+    let json_mode = args.iter().any(|a| a == "--json");
+    let src = read_text(file);
+    match run_synth_invariants_source(&src) {
+        Ok(invs) => {
+            if json_mode {
+                let mut arr = Vec::new();
+                for (fn_name, line, inv) in invs {
+                    let mut m = std::collections::BTreeMap::new();
+                    m.insert("function".into(), aegis::span::JsonValue::Str(fn_name));
+                    m.insert("line".into(), aegis::span::JsonValue::Int(line as i64));
+                    m.insert("invariant".into(), aegis::span::JsonValue::Str(inv));
+                    arr.push(aegis::span::JsonValue::Obj(m));
+                }
+                println!(
+                    "{}",
+                    aegis::span::JsonValue::Arr(arr).to_string_pretty()
+                );
+            } else if invs.is_empty() {
+                println!("No synthesizable while-loop invariants found.");
+            } else {
+                for (fn_name, line, inv) in invs {
+                    println!("{}:{} [{}] invariant {{ {} }}", file, line, fn_name, inv);
+                }
+            }
+        }
+        Err(d) => {
+            eprintln!("{}", d);
+            process::exit(1);
+        }
+    }
+}
+
+fn cmd_cache(args: &[String]) {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("stats");
+    let json_mode = args.iter().any(|a| a == "--json");
+    let path = ProofCache::default_path();
+    match sub {
+        "clear" => {
+            if let Err(e) = ProofCache::clear(&path) {
+                eprintln!("failed to clear cache: {}", e);
+                process::exit(1);
+            }
+            if json_mode {
+                println!("{{\"cleared\": true}}");
+            } else {
+                println!("Cleared proof cache at {}", path.display());
+            }
+        }
+        _ => {
+            let cache = ProofCache::load(&path);
+            if json_mode {
+                println!("{}", cache.to_json().to_string_pretty());
+            } else {
+                println!(
+                    "Proof cache ({}): {} cached kernel certificate(s)",
+                    path.display(),
+                    cache.len()
+                );
+            }
         }
     }
 }

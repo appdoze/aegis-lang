@@ -8,7 +8,7 @@
 
 Aegis fuses the strongest architectural ideas from **Blood**, **Rattle**, and **Goose** while preserving **Rust/LLVM's** production speed and ecosystem—wrapped in brand-new **anti-gaming AI guardrails** and a **Compiler-as-an-Agent-Oracle (MCP)** interface.
 
-> **Current Status (`v0.2.1` — Early Research Prototype):** Working end-to-end compiler, verifier, tiny proof kernel, deterministic effect simulator, Rust/LLVM lowering, and MCP server (**0 external crates**, builds offline in ~4s, **16/16 integration tests passing**). Not production-ready yet—see [**Current Status & Strengths**](docs/STATUS_AND_STRENGTHS.md) and [**Limitations & Trust Boundaries**](docs/LIMITATIONS.md).
+> **Current Status (`v0.3.0` — Research Prototype, Binary & Systems Upgrade):** Working end-to-end compiler, verifier, offline `QF_BV` bitvector & Linear-MBA proof kernel, auto loop-invariant synthesizer, deterministic effect simulator, Rust/LLVM lowering with real OS effects & zero-copy binary layouts, content-addressed proof cache, and MCP server (**0 external crates**, builds offline in ~3s, **20/20 integration tests passing**). Not production-ready yet—see [**Current Status & Strengths**](docs/STATUS_AND_STRENGTHS.md) and [**Limitations & Trust Boundaries**](docs/LIMITATIONS.md).
 
 ### Where Aegis Shines Today
 - **Zero-`unsafe` speed on complex loops:** Proven **1.44×–1.52× faster than idiomatic Safe Rust** (up to **18.3 GB/s**) on 2-pointer array kernels (`symmetric_pair_diff`), with `9/9` bounds checks proven elided (`--bce-lines`).
@@ -61,10 +61,17 @@ Lowers verified Aegis code to clean, compilable Rust:
 - Emits bounds-check-elided `/* AEGIS PROVEN IN-BOUNDS */ unsafe { *buf.get_unchecked(...) }` **only** on sites backed by L2/L3 proof certificates.
 - Preserves contracted `extern "rust"` FFI seams and logs every seam transparently in `trust.json`.
 
-### 6. Goose-Inspired Performance & Isolation Guarantees (New in `v0.2`)
+### 6. Goose-Inspired Performance & Isolation Guarantees (`v0.2`)
 - **`#[checkfree]` + `--bce-lines`:** Any function marked `#[checkfree]` fails compilation (`E_CHECKFREE_VIOLATION`) if *any* runtime bounds or division check survives proof elision. `--bce-lines` (and JSON/MCP output) reports every `ELIDED` vs. `RETAINED` site line-by-line.
-- **Opt-In O(1) Scoped Arenas (`arena scratch { ... }`):** Allocate temporary data in a scoped data-stack region with compile-time escape prevention (`E_ARENA_ESCAPE`) and O(1) bulk teardown.
+- **Opt-In O(1) Scoped Arenas (`arena scratch { ... }`):** Real bump-pointer `AegisArena` with compile-time escape prevention (`E_ARENA_ESCAPE`) and O(1) bulk teardown.
 - **Share-Nothing Contained Workers (`Worker.spawn_contained`):** Isolated actors with zero shared mutable state (`E_WORKER_SHARED_STATE` rejects passing borrowed `view`s). Worker crashes/assertions are safely contained and returned to the supervisor in both `aegis sim` and lowered Rust (`catch_unwind`).
+
+### 7. Binary Systems, Offline `QF_BV` Bitvector Kernel & Taint Security (New in `v0.3.0`)
+- **Bit-Exact Binary Types & Zero-Copy Layouts:** Fixed-width integers (`u8`..`i32`), explicit endianness (`u16le`/`u16be`/`u32le`/`u32be`/`u64le`/`u64be`), floats (`f32`/`f64`), portable SIMD (`u8x16`/`u8x32`/`i64x4`), hex/binary literals (`0xFF`, `0b1010`), bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`), wrapping (`+%`, `-%`, `*%`), bit-slicing (`insn[31..24]`), mutable slices (`mut [T]` + `buf[i] = v`), and `#[layout_binary]` structs that auto-generate bounds-verified zero-copy `load_verified(buf, off)` readers.
+- **Offline `QF_BV` Bitvector & Linear-MBA Proof Kernel (`src/kernel.rs`):** Proves known-bits bounds (`0 <= (b & 0xFF) <= 255`, `0 <= insn[31..24] <= 255`) for zero-bounds-check S-box/opcode indexing, multi-variable interval arithmetic, and exact 1–3 variable Linear-MBA identities (e.g. `(a ^ b) + 2 * (a & b) == a + b`) with **zero external SMT dependencies**.
+- **Automatic Loop-Invariant Synthesis (`aegis synth-invariant`):** Automatically synthesizes Hoare invariants for standard counter/bounds loops (`while i < n`) so `#[checkfree]` in-place loops verify without boilerplate.
+- **ADTs, Generics, Traits, Multi-File Imports & Proof Cache:** `enum` / `#[packed_enum]` with exhaustive `match` (`E_NON_EXHAUSTIVE_MATCH`), generics `<T, U>`, `trait` & `impl` blocks, recursive `import "mod.ag"`, and a content-addressed `.aegis_proof_cache` (`aegis cache stats|clear`).
+- **Compile-Time `Untrusted<T>` Taint Firewall & Capability Locks:** Blocks unsanitized untrusted inputs from reaching sensitive sinks (`Fs.write`, `Proc.spawn`, `Net.send`, `Sql.query` -> `E_UNTRUSTED_SINK`), enforces negative capability locks (`!FsWrite` -> `E_FORBIDDEN_EFFECT`), tracks `Fuel(N)`/`Alloc(N)` budgets and `raises { Err }`, and lowers `Clock`, `Fs`, `Rng`, `Worker` to real Rust `std` OS handlers.
 
 ---
 
@@ -76,7 +83,7 @@ Requires only a standard Rust toolchain (`rustc` + `cargo`). Zero crates are dow
 git clone https://github.com/appdoze/aegis-lang.git
 cd aegis-lang
 
-# Run the full integration test suite (10 tests, ~0.01s)
+# Run the full integration test suite (20 tests, ~0.2s)
 cargo test
 ```
 
@@ -105,7 +112,13 @@ cargo run --quiet -- sim examples/consensus_sim.ag --fn fragile_round --seeds 20
 cargo run --quiet -- check examples/goose_fusion.ag --bce-lines
 cargo run --quiet -- sim examples/goose_fusion.ag --fn supervise_workers --seeds 10
 
-# 8. Lower verified Aegis to native Rust + trust.json + SMT-LIB2 obligations
+# 8. Binary Kernel v0.3 showcase (QF_BV bitvector elision, Linear-MBA, layout_binary, mut slices, Untrusted<T>)
+cargo run --quiet -- check examples/binary_kernel.ag --bce-lines
+cargo run --quiet -- synth-invariant examples/binary_kernel.ag
+cargo run --quiet -- build examples/binary_kernel.ag --out target/aegis_v03_out --emit-smt
+rustc --crate-type lib target/aegis_v03_out/generated.rs -o target/aegis_v03_out/libaegis_v03.rlib
+
+# 9. Lower verified Aegis to native Rust + trust.json + SMT-LIB2 obligations
 cargo run --quiet -- build examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --out target/aegis_out --emit-smt
 rustc --crate-type lib target/aegis_out/generated.rs -o target/aegis_out/libaegis_gen.rlib
 ```
@@ -219,9 +232,9 @@ See [docs/LIMITATIONS.md](docs/LIMITATIONS.md) for a candid breakdown of what Ae
 ## Roadmap
 
 - **v0.1:** Zero-dependency parser, L0 origin & typed-effect checker, L1 refinements & BFS model checker, L2 symbolic/difference-logic contract verifier, L3 tiny proof kernel & `trust.json`, `--impl-only` spec-lock, `audit-spec`, `context`, deterministic `sim`, Rust/LLVM lowering, and `aegis mcp`.
-- **v0.2 (Current):** Goose-inspired `#[checkfree]` + `--bce-lines` bounds-check elimination guarantees, opt-in O(1) scoped `arena` regions with `E_ARENA_ESCAPE` prevention, and share-nothing isolated `Worker.spawn_contained` actors with fault containment in `aegis sim` and Rust codegen.
-- **v0.3:** Generics, packed/variable-sized enums (`@packed_enum`), flat relative-offset zero-copy verified loaders, checked multi-frame `raises` returns, and optional Z3/CVC5 bridge.
-- **v0.4:** Translation validation / verified x86-64 & WASM-core kernel emitter for `#[verified_binary]` functions.
+- **v0.2:** Goose-inspired `#[checkfree]` + `--bce-lines` bounds-check elimination guarantees, opt-in O(1) scoped `arena` regions with `E_ARENA_ESCAPE` prevention, and share-nothing isolated `Worker.spawn_contained` actors with fault containment in `aegis sim` and Rust codegen.
+- **v0.3 (Current):** Bit-exact binary types (`u8`..`u64be`, bit-slices, `#[layout_binary]`, portable SIMD), mutable slices (`mut [T]`), `enum`/`#[packed_enum]` + exhaustive `match`, generics/traits/impls, offline `QF_BV` bitvector + Linear-MBA + interval proof kernel, automatic loop-invariant synthesis (`aegis synth-invariant`), `Untrusted<T>` taint firewall, negative capability locks (`!FsWrite`) + `Fuel`/`Alloc`/`raises`, real OS effect handlers & bump-pointer `AegisArena`, multi-file `import`, content-addressed proof cache, and expanded `aegis mcp` (`aegis_synth_invariant`, `aegis_build`).
+- **v0.4:** Translation validation / verified x86-64 & WASM-core kernel emitter for `#[verified_binary]` functions, full monomorphizing type-checker for higher-kinded generics, and optional external Z3/CVC5 invocation bridge.
 
 ## License
 

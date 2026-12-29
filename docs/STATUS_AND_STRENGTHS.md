@@ -1,21 +1,21 @@
 # Aegis Current Status & Where It Shines Today
 
-This document gives a clear, evidence-backed snapshot of **where Aegis (`v0.2.1`) stands right now** and **what it already does demonstrably well** (for the flip side—gaps, TCB, and caveats—see [LIMITATIONS.md](LIMITATIONS.md)).
+This document gives a clear, evidence-backed snapshot of **where Aegis (`v0.3.0`) stands right now** and **what it already does demonstrably well** (for the flip side—gaps, TCB, and caveats—see [LIMITATIONS.md](LIMITATIONS.md)).
 
 ---
 
-## 1. Where Aegis Is At Currently (`v0.2.1`)
+## 1. Where Aegis Is At Currently (`v0.3.0`)
 
 Aegis is a **working, self-contained, zero-dependency compiler & verification prototype**—not yet production-ready, but far beyond a paper design:
 
 | Metric / Component | Current State |
 | :--- | :--- |
-| **Toolchain Bootstrap** | Pure `std` Rust (**0 external crates**), compiles offline in ~3–4s |
-| **Verification Pipeline** | Full **L0 → L3** ladder live: origin inference, typed effects, refinements, BFS model checker, Hoare-logic loop invariants, difference-logic contract solver, and independent proof kernel (`src/kernel.rs`) |
-| **CLI Commands Live** | `check` (`--spec`, `--impl-only`, `--bce-lines`, `--json`), `audit-spec`, `context`, `sim`, `build` (`--emit-smt`), `mcp` |
-| **Native Lowering** | Emits warning-free, compilable Rust/LLVM code with proven bounds-check elision (`get_unchecked`), automatic `'a` lifetime synthesis, `arena` scopes, and `catch_unwind` contained workers |
-| **Test Suite & CI** | **16 / 16** end-to-end integration tests passing in `0.02s` + GitHub Actions CI verifying every example and compiling lowered Rust with `rustc -O` |
-| **Showcase Software** | `apps/aegis_stream` (20M-sample telemetry & risk engine) + 4 focused examples (`safe_math`, `weak_spec`, `consensus_sim`, `goose_fusion`) |
+| **Toolchain Bootstrap** | Pure `std` Rust (**0 external crates**), compiles offline in ~2–3s |
+| **Verification Pipeline** | Full **L0 → L3** ladder live: origin inference, typed & negative (`!Eff`) effects, `Untrusted<T>` taint firewall, refinements, exhaustive `match`, BFS model checker, Hoare-logic loop invariants + auto-synthesizer, difference-logic + interval + offline `QF_BV` bitvector/Linear-MBA solver, independent proof kernel (`src/kernel.rs`), and content-addressed `.aegis_proof_cache` |
+| **CLI Commands Live** | `check` (`--spec`, `--impl-only`, `--bce-lines`, `--no-cache`, `--json`), `audit-spec`, `context`, `sim`, `synth-invariant`, `cache [stats\|clear]`, `build` (`--emit-smt`), `mcp` |
+| **Native Lowering** | Emits warning-free, compilable Rust/LLVM code with proven bounds-check elision (`get_unchecked` / `get_unchecked_mut`), zero-copy `#[layout_binary]` `load_verified` readers, automatic `'a` lifetime synthesis, bump-pointer `AegisArena`, `Untrusted<T>`, real `Clock`/`Fs`/`Rng`/`Worker` OS handlers, and `catch_unwind` contained workers |
+| **Test Suite & CI** | **20 / 20** end-to-end integration tests passing in `0.2s` (including live `rustc` compilation of generated Rust) + GitHub Actions CI |
+| **Showcase Software** | `apps/aegis_stream` (20M-sample telemetry & risk engine) + 5 focused examples (`safe_math`, `weak_spec`, `consensus_sim`, `goose_fusion`, `binary_kernel`) |
 
 ---
 
@@ -47,7 +47,12 @@ Because side effects (`Net`, `Clock`, `Rng`, `Fs`, `Worker`) are typed via `need
 
 ### 6. Dramatic LLM Token Savings & Native MCP Integration
 - **`aegis context`** slices only the types, effects, and callee signatures needed to edit one function—reducing context by **85.3%** on `examples/safe_math.ag` and **96.9%** (`4867 -> 152 bytes`) on `apps/aegis_stream/stream_core.ag`.
-- **`aegis mcp`** exposes the entire compiler (`aegis_check`, `aegis_context`, `aegis_audit_spec`, `aegis_sim`) directly to AI agents as structured JSON-RPC 2.0 tools.
+- **`aegis mcp`** exposes the entire compiler (`aegis_check`, `aegis_context`, `aegis_audit_spec`, `aegis_sim`, `aegis_synth_invariant`, `aegis_build`) directly to AI agents as structured JSON-RPC 2.0 tools.
+
+### 7. Zero-Copy Binary Analysis & Taint-Safe Systems Kernels (New in `v0.3.0`)
+- **Offline `QF_BV` bitvector bounds elision & Linear-MBA verification:** `examples/binary_kernel.ag` proves 256-entry S-box/opcode indexing (`sbox[b & 0xFF]`, `sbox[insn[31..24]]`) and obfuscated Linear-MBA equivalence (`(a ^ b) + 2 * (a & b) == a + b`) with **0 retained bounds checks** and **0 external SMT crates**.
+- **In-place `mut [T]` loops with zero boilerplate:** Auto-synthesizes Hoare invariants for `xor_patch_in_place` and emits proven `get_unchecked_mut`.
+- **Compile-time taint & capability firewall:** Rejects unsanitized `Untrusted<str>` flows into `Fs.write`/`Proc.spawn`/`Net.send`/`Sql.query` (`E_UNTRUSTED_SINK`) and enforces negative capability locks like `!FsWrite` (`E_FORBIDDEN_EFFECT`).
 
 ---
 

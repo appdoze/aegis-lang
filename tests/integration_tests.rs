@@ -495,3 +495,222 @@ fn test_aegis_stream_app_full_verification_spec_lock_and_sim() {
     let sim = run_sim_source(src, "run_resilient_ingest", &cfg).expect("sim");
     assert!(sim.passed, "resilient ingest failed sim: {:?}", sim);
 }
+
+#[test]
+fn test_v03_binary_kernel_showcase_qfbv_mba_mut_slice_and_rustc_compile() {
+    let src = include_str!("../examples/binary_kernel.ag");
+    let out = run_check_source(src, None, false);
+    assert!(
+        out.ok,
+        "examples/binary_kernel.ag failed verification: {:?}",
+        out.diagnostics
+    );
+    let receipt = out.receipt.expect("receipt");
+    assert!(receipt.all_verified);
+    assert_eq!(receipt.axioms_used, 0);
+    assert_eq!(receipt.retained_bounds_checks, 0);
+    // 2 bounds checks elided in decode_sbox_and_opcode (b & 0xFF, insn[31..24])
+    // + 2 bounds checks elided in xor_patch_in_place (read buf[i] + write buf[i] = ...)
+    assert!(
+        receipt.total_elided_bounds_checks >= 4,
+        "expected >= 4 elided bounds checks, got {}",
+        receipt.total_elided_bounds_checks
+    );
+    assert!(receipt.checkfree_functions.contains(&"decode_sbox_and_opcode".to_string()));
+    assert!(receipt.checkfree_functions.contains(&"xor_patch_in_place".to_string()));
+
+    // Verify auto-synthesized loop invariant reported by synth API
+    let invs = aegis::run_synth_invariants_source(src).expect("synth invariants");
+    assert!(
+        invs.iter().any(|(fn_name, _, inv)| fn_name == "xor_patch_in_place" && inv.contains("i >= 0")),
+        "expected synthesized invariant for xor_patch_in_place, got {:?}",
+        invs
+    );
+
+    // Emit Rust code and actually compile it with `rustc --crate-type lib`!
+    let (rust_code, _, _) = run_build_source(src, None, false).expect("build binary_kernel");
+    assert!(rust_code.contains("pub struct MiniPeHeader"));
+    assert!(rust_code.contains("pub fn load_verified(buf: &[u8], off: usize)"));
+    assert!(rust_code.contains("pub enum Op"));
+    assert!(rust_code.contains("pub struct AegisArena"));
+    assert!(rust_code.contains("get_unchecked_mut"));
+
+    let tmp_dir = std::env::temp_dir().join("aegis_v03_rustc_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let rs_path = tmp_dir.join("binary_kernel_gen.rs");
+    let rlib_path = tmp_dir.join("libbinary_kernel_gen.rlib");
+    std::fs::write(&rs_path, &rust_code).expect("write generated rust");
+
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--crate-type",
+            "lib",
+            "-A",
+            "warnings",
+            rs_path.to_str().unwrap(),
+            "-o",
+            rlib_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        status.status.success(),
+        "emitted Rust failed to compile with rustc!\nstderr:\n{}\n--- code ---\n{}",
+        String::from_utf8_lossy(&status.stderr),
+        rust_code
+    );
+}
+
+#[test]
+fn test_v03_untrusted_taint_firewall_and_forbidden_effects() {
+    // Raw Untrusted<str> flowing directly into Fs.write MUST fail with E_UNTRUSTED_SINK
+    let tainted = r#"
+fn bad_sink(raw: Untrusted<str>) -> i64
+    needs { Fs }
+{
+    let _ok = Fs.write(raw, 1)
+    return 0
+}
+"#;
+    let out = run_check_source(tainted, None, false);
+    assert!(!out.ok);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_UNTRUSTED_SINK"),
+        "expected E_UNTRUSTED_SINK, got {:?}",
+        out.diagnostics
+    );
+
+    // Passing through a sanitizer clears taint
+    let sanitized = r#"
+fn good_sink(raw: Untrusted<str>) -> i64
+    needs { Fs }
+{
+    let clean = sanitize_path(raw)
+    let _ok = Fs.write(clean, 1)
+    return 0
+}
+"#;
+    let out_ok = run_check_source(sanitized, None, false);
+    assert!(out_ok.ok, "sanitized sink should pass: {:?}", out_ok.diagnostics);
+
+    // Forbidden negative capability `!FsWrite` rejects Fs.write
+    let forbidden = r#"
+fn readonly_violator(p: str) -> i64
+    needs { FsRead, !FsWrite }
+{
+    let _ok = Fs.write(p, 1)
+    return 0
+}
+"#;
+    let out_forb = run_check_source(forbidden, None, false);
+    assert!(!out_forb.ok);
+    assert!(
+        out_forb.diagnostics.iter().any(|d| d.code == "E_FORBIDDEN_EFFECT"),
+        "expected E_FORBIDDEN_EFFECT, got {:?}",
+        out_forb.diagnostics
+    );
+}
+
+#[test]
+fn test_v03_exhaustive_match_and_immutable_slice_write_rejected() {
+    // Missing `Color::Blue` variant MUST fail with E_NON_EXHAUSTIVE_MATCH
+    let non_exhaustive = r#"
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+fn code(c: Color) -> i64 {
+    match c {
+        Color::Red => { return 1 }
+        Color::Green => { return 2 }
+    }
+    return 0
+}
+"#;
+    let out = run_check_source(non_exhaustive, None, false);
+    assert!(!out.ok);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_NON_EXHAUSTIVE_MATCH"),
+        "expected E_NON_EXHAUSTIVE_MATCH, got {:?}",
+        out.diagnostics
+    );
+
+    // Writing to an immutable slice `[i64]` MUST fail with E_IMMUTABLE_SLICE_WRITE
+    let immut_write = r#"
+fn bad_write(buf: [i64]) -> i64
+    requires { len(buf) > 0 }
+{
+    buf[0] = 42
+    return 0
+}
+"#;
+    let out2 = run_check_source(immut_write, None, false);
+    assert!(!out2.ok);
+    assert!(
+        out2.diagnostics.iter().any(|d| d.code == "E_IMMUTABLE_SLICE_WRITE"),
+        "expected E_IMMUTABLE_SLICE_WRITE, got {:?}",
+        out2.diagnostics
+    );
+}
+
+#[test]
+fn test_v03_multifile_imports_proof_cache_and_mcp_new_tools() {
+    let tmp = std::env::temp_dir().join("aegis_v03_import_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let helper_path = tmp.join("helper.ag");
+    let main_path = tmp.join("main.ag");
+    let cache_path = tmp.join("proof_cache.tsv");
+
+    std::fs::write(
+        &helper_path,
+        r#"
+#[verified]
+fn helper_mba(x: i64, y: i64) -> i64
+    ensures { result == x + y }
+{
+    return (x | y) + (x & y)
+}
+"#,
+    )
+    .expect("write helper");
+
+    std::fs::write(
+        &main_path,
+        r#"
+import "helper.ag"
+
+#[verified]
+fn caller(a: i64, b: i64) -> i64
+    requires { a >= 0 && b >= 0 }
+    ensures { result >= 0 }
+{
+    return a + b
+}
+"#,
+    )
+    .expect("write main");
+
+    let _ = aegis::cache::ProofCache::clear(&cache_path);
+    let out = aegis::run_check_file(&main_path, None, false, Some(&cache_path));
+    assert!(out.ok, "multi-file import check failed: {:?}", out.diagnostics);
+
+    // Proof cache should now contain 2 cached kernel verdicts
+    let loaded = aegis::cache::ProofCache::load(&cache_path);
+    assert_eq!(loaded.len(), 2, "expected 2 cached proofs in proof cache");
+
+    // MCP oracle exposes v0.3.0 tools: aegis_synth_invariant & aegis_build
+    let req = r#"{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}"#;
+    let resp = aegis::mcp::handle_mcp_request(req).to_string_compact();
+    assert!(resp.contains("aegis_synth_invariant"));
+    assert!(resp.contains("aegis_build"));
+
+    let synth_req = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"aegis_synth_invariant","arguments":{"source":"fn f(buf: [i64]) -> i64 { let n = len(buf) let mut i = 0 while i < n { i = i + 1 } return i }"}}}"#;
+    let synth_resp = aegis::mcp::handle_mcp_request(synth_req).to_string_compact();
+    assert!(
+        synth_resp.contains("(i >= 0) && (i <= n)"),
+        "resp: {}",
+        synth_resp
+    );
+}

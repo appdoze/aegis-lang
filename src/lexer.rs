@@ -7,6 +7,13 @@ pub enum TokenKind {
     Spec,
     Extern,
     Struct,
+    Enum,
+    Match,
+    Trait,
+    Impl,
+    For,
+    Import,
+    Raises,
     Type,
     Where,
     Model,
@@ -51,9 +58,12 @@ pub enum TokenKind {
     RBracket,  // ]
     Comma,     // ,
     Colon,     // :
+    ColonColon,// ::
     Semi,      // ;
     Dot,       // .
+    DotDot,    // ..
     Arrow,     // ->
+    FatArrow,  // =>
     Implies,   // ==>
     EqEq,      // ==
     NotEq,     // !=
@@ -61,10 +71,19 @@ pub enum TokenKind {
     Ge,        // >=
     Lt,        // <
     Gt,        // >
+    Shl,       // <<
+    Shr,       // >>
     Eq,        // =
     AndAnd,    // &&
     OrOr,      // ||
+    Amp,       // &
+    Pipe,      // |
+    Caret,     // ^
+    Tilde,     // ~
     Bang,      // !
+    WrapAdd,   // +%
+    WrapSub,   // -%
+    WrapMul,   // *%
     Plus,      // +
     Minus,     // -
     Star,      // *
@@ -166,22 +185,68 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             b'0'..=b'9' => {
                 let start = pos;
                 let start_col = col;
-                let mut digits = String::new();
-                while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
-                    if bytes[pos] != b'_' {
-                        digits.push(bytes[pos] as char);
+                let val: i64 = if ch == b'0'
+                    && pos + 1 < bytes.len()
+                    && (bytes[pos + 1] == b'x' || bytes[pos + 1] == b'X')
+                {
+                    pos += 2;
+                    col += 2;
+                    let mut hex = String::new();
+                    while pos < bytes.len() && (bytes[pos].is_ascii_hexdigit() || bytes[pos] == b'_') {
+                        if bytes[pos] != b'_' {
+                            hex.push(bytes[pos] as char);
+                        }
+                        pos += 1;
+                        col += 1;
                     }
-                    pos += 1;
-                    col += 1;
-                }
-                let val: i64 = digits.parse().map_err(|_| {
-                    Diagnostic::error(
-                        "E_LEX_INT",
-                        "parse",
-                        Span::new(line, start_col, start, pos),
-                        format!("invalid integer literal '{}'", digits),
-                    )
-                })?;
+                    u64::from_str_radix(&hex, 16).map(|v| v as i64).map_err(|_| {
+                        Diagnostic::error(
+                            "E_LEX_INT",
+                            "parse",
+                            Span::new(line, start_col, start, pos),
+                            format!("invalid hex literal '0x{}'", hex),
+                        )
+                    })?
+                } else if ch == b'0'
+                    && pos + 1 < bytes.len()
+                    && (bytes[pos + 1] == b'b' || bytes[pos + 1] == b'B')
+                {
+                    pos += 2;
+                    col += 2;
+                    let mut bin = String::new();
+                    while pos < bytes.len() && (bytes[pos] == b'0' || bytes[pos] == b'1' || bytes[pos] == b'_') {
+                        if bytes[pos] != b'_' {
+                            bin.push(bytes[pos] as char);
+                        }
+                        pos += 1;
+                        col += 1;
+                    }
+                    u64::from_str_radix(&bin, 2).map(|v| v as i64).map_err(|_| {
+                        Diagnostic::error(
+                            "E_LEX_INT",
+                            "parse",
+                            Span::new(line, start_col, start, pos),
+                            format!("invalid binary literal '0b{}'", bin),
+                        )
+                    })?
+                } else {
+                    let mut digits = String::new();
+                    while pos < bytes.len() && (bytes[pos].is_ascii_digit() || bytes[pos] == b'_') {
+                        if bytes[pos] != b'_' {
+                            digits.push(bytes[pos] as char);
+                        }
+                        pos += 1;
+                        col += 1;
+                    }
+                    digits.parse().map_err(|_| {
+                        Diagnostic::error(
+                            "E_LEX_INT",
+                            "parse",
+                            Span::new(line, start_col, start, pos),
+                            format!("invalid integer literal '{}'", digits),
+                        )
+                    })?
+                };
                 tokens.push(Token {
                     kind: TokenKind::IntLit(val),
                     span: Span::new(line, start_col, start, pos),
@@ -202,6 +267,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     "spec" => TokenKind::Spec,
                     "extern" => TokenKind::Extern,
                     "struct" => TokenKind::Struct,
+                    "enum" => TokenKind::Enum,
+                    "match" => TokenKind::Match,
+                    "trait" => TokenKind::Trait,
+                    "impl" => TokenKind::Impl,
+                    "for" => TokenKind::For,
+                    "import" => TokenKind::Import,
+                    "raises" => TokenKind::Raises,
                     "type" => TokenKind::Type,
                     "where" => TokenKind::Where,
                     "model" => TokenKind::Model,
@@ -244,8 +316,24 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 let rest = &bytes[pos..];
                 let (kind, len) = if rest.starts_with(b"==>") {
                     (TokenKind::Implies, 3)
+                } else if rest.starts_with(b"=>") {
+                    (TokenKind::FatArrow, 2)
                 } else if rest.starts_with(b"->") {
                     (TokenKind::Arrow, 2)
+                } else if rest.starts_with(b"::") {
+                    (TokenKind::ColonColon, 2)
+                } else if rest.starts_with(b"..") {
+                    (TokenKind::DotDot, 2)
+                } else if rest.starts_with(b"<<") {
+                    (TokenKind::Shl, 2)
+                } else if rest.starts_with(b">>") {
+                    (TokenKind::Shr, 2)
+                } else if rest.starts_with(b"+%") {
+                    (TokenKind::WrapAdd, 2)
+                } else if rest.starts_with(b"-%") {
+                    (TokenKind::WrapSub, 2)
+                } else if rest.starts_with(b"*%") {
+                    (TokenKind::WrapMul, 2)
                 } else if rest.starts_with(b"==") {
                     (TokenKind::EqEq, 2)
                 } else if rest.starts_with(b"!=") {
@@ -274,6 +362,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                         b'<' => (TokenKind::Lt, 1),
                         b'>' => (TokenKind::Gt, 1),
                         b'=' => (TokenKind::Eq, 1),
+                        b'&' => (TokenKind::Amp, 1),
+                        b'|' => (TokenKind::Pipe, 1),
+                        b'^' => (TokenKind::Caret, 1),
+                        b'~' => (TokenKind::Tilde, 1),
                         b'!' => (TokenKind::Bang, 1),
                         b'+' => (TokenKind::Plus, 1),
                         b'-' => (TokenKind::Minus, 1),

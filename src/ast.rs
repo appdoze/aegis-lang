@@ -1,5 +1,5 @@
 use crate::span::Span;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -9,12 +9,56 @@ pub struct Program {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
+    Import { path: String, span: Span },
     TypeAlias(TypeAlias),
     StructDef(StructDef),
+    EnumDef(EnumDef),
+    TraitDef(TraitDef),
+    ImplBlock(ImplBlock),
     Function(Function),
     SpecFn(SpecFn),
     ExternFn(ExternFn),
     ModelCheck(ModelCheckSpec),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDef {
+    pub packed: bool,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub variants: Vec<EnumVariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitMethodSig {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDef {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub methods: Vec<TraitMethodSig>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplBlock {
+    pub trait_name: Option<String>,
+    pub target_type: String,
+    pub methods: Vec<Function>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +71,9 @@ pub struct TypeAlias {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDef {
+    pub layout_binary: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<(String, TypeExpr, Span)>,
     pub span: Span,
 }
@@ -70,14 +116,21 @@ pub struct Param {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeExpr {
-    Int,                    // i64
-    UInt,                   // u64
-    Bool,                   // bool
-    Str,                    // str
-    Unit,                   // ()
-    View(Box<TypeExpr>),    // view T (origin-inferred borrowed view, no 'a!)
-    Slice(Box<TypeExpr>),   // [T]
-    Named(String),          // Refinement alias or struct name
+    Int,                                    // i64
+    UInt,                                   // u64
+    FixedInt { signed: bool, bits: u8 },    // u8, u16, u32, i8, i16, i32
+    EndianInt { bits: u8, big_endian: bool }, // u16le, u16be, u32le, u32be, u64le, u64be
+    Float(u8),                              // f32, f64
+    Simd { elem: String, lanes: u8 },       // u8x16, u8x32, i64x4
+    Bool,                                   // bool
+    Str,                                    // str
+    Unit,                                   // ()
+    View(Box<TypeExpr>),                    // view T (origin-inferred borrowed view, no 'a!)
+    Slice(Box<TypeExpr>),                   // [T]
+    MutSlice(Box<TypeExpr>),                // mut [T] (mutable slice for in-place patching!)
+    Untrusted(Box<TypeExpr>),               // Untrusted<T> (compile-time taint wrapper!)
+    Generic(String, Vec<TypeExpr>),         // Vec<T>, Map<K, V>, Custom<T>
+    Named(String),                          // Refinement alias, struct, enum, or type param
 }
 
 impl fmt::Display for TypeExpr {
@@ -85,11 +138,25 @@ impl fmt::Display for TypeExpr {
         match self {
             TypeExpr::Int => write!(f, "i64"),
             TypeExpr::UInt => write!(f, "u64"),
+            TypeExpr::FixedInt { signed, bits } => {
+                write!(f, "{}{}", if *signed { "i" } else { "u" }, bits)
+            }
+            TypeExpr::EndianInt { bits, big_endian } => {
+                write!(f, "u{}{}", bits, if *big_endian { "be" } else { "le" })
+            }
+            TypeExpr::Float(bits) => write!(f, "f{}", bits),
+            TypeExpr::Simd { elem, lanes } => write!(f, "{}x{}", elem, lanes),
             TypeExpr::Bool => write!(f, "bool"),
             TypeExpr::Str => write!(f, "str"),
             TypeExpr::Unit => write!(f, "()"),
             TypeExpr::View(inner) => write!(f, "view {}", inner),
             TypeExpr::Slice(inner) => write!(f, "[{}]", inner),
+            TypeExpr::MutSlice(inner) => write!(f, "mut [{}]", inner),
+            TypeExpr::Untrusted(inner) => write!(f, "Untrusted<{}>", inner),
+            TypeExpr::Generic(name, args) => {
+                let s: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+                write!(f, "{}<{}>", name, s.join(", "))
+            }
             TypeExpr::Named(n) => write!(f, "{}", n),
         }
     }
@@ -100,9 +167,13 @@ pub struct Function {
     pub tier: VerifyTier,
     pub checkfree: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
     pub effects: BTreeSet<String>,
+    pub forbidden_effects: BTreeSet<String>,
+    pub resource_limits: BTreeMap<String, i64>,
+    pub raises: Vec<String>,
     pub requires: Vec<Expr>,
     pub ensures: Vec<Expr>,
     pub body: Vec<Stmt>,
@@ -167,6 +238,17 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    IndexAssign {
+        target: String,
+        index: Expr,
+        value: Expr,
+        span: Span,
+    },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     If {
         cond: Expr,
         then_body: Vec<Stmt>,
@@ -202,6 +284,25 @@ pub enum Stmt {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pattern {
+    Wildcard,
+    IntLit(i64),
+    BoolLit(bool),
+    Variant {
+        enum_name: String,
+        variant: String,
+        bindings: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinOp {
     Add,
@@ -209,6 +310,14 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    WrapAdd, // +%
+    WrapSub, // -%
+    WrapMul, // *%
+    BitAnd,  // &
+    BitOr,   // |
+    BitXor,  // ^
+    Shl,     // <<
+    Shr,     // >>
     Eq,
     Ne,
     Lt,
@@ -228,6 +337,14 @@ impl BinOp {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::WrapAdd => "+%",
+            BinOp::WrapSub => "-%",
+            BinOp::WrapMul => "*%",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
             BinOp::Eq => "==",
             BinOp::Ne => "!=",
             BinOp::Lt => "<",
@@ -245,6 +362,7 @@ impl BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    BitNot, // ~
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +385,16 @@ pub enum ExprKind {
     Index {
         base: Box<Expr>,
         index: Box<Expr>,
+    },
+    BitSlice {
+        base: Box<Expr>,
+        hi: u8,
+        lo: u8,
+    },
+    EnumVariant {
+        enum_name: String,
+        variant: String,
+        args: Vec<Expr>,
     },
     Field {
         base: Box<Expr>,
@@ -319,10 +447,20 @@ impl Expr {
                 format!("[{}]", parts.join(", "))
             }
             ExprKind::Index { base, index } => format!("{}[{}]", base.pretty(), index.pretty()),
+            ExprKind::BitSlice { base, hi, lo } => format!("{}[{}..{}]", base.pretty(), hi, lo),
+            ExprKind::EnumVariant { enum_name, variant, args } => {
+                if args.is_empty() {
+                    format!("{}::{}", enum_name, variant)
+                } else {
+                    let parts: Vec<String> = args.iter().map(|e| e.pretty()).collect();
+                    format!("{}::{}({})", enum_name, variant, parts.join(", "))
+                }
+            }
             ExprKind::Field { base, field } => format!("{}.{}", base.pretty(), field),
             ExprKind::Unary { op, expr } => match op {
                 UnOp::Neg => format!("(-{})", expr.pretty()),
                 UnOp::Not => format!("(!{})", expr.pretty()),
+                UnOp::BitNot => format!("(~{})", expr.pretty()),
             },
             ExprKind::Binary { op, left, right } => {
                 format!("({} {} {})", left.pretty(), op.as_str(), right.pretty())

@@ -6,7 +6,7 @@ use crate::hash::sha256_hex;
 use crate::span::JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const KERNEL_VERSION: &str = "aegis-kernel-0.2.0";
+pub const KERNEL_VERSION: &str = "aegis-kernel-0.3.0";
 
 #[derive(Debug, Clone)]
 pub struct ProofCertificate {
@@ -43,6 +43,8 @@ pub enum ProofTerm {
     ByLinearDiffLogic,
     /// Discharged by finite-domain / symbolic interval arithmetic.
     ByIntervalArith,
+    /// Discharged by offline Bitvector (`QF_BV`) known-bits range bounds & Linear-MBA minterm theory.
+    ByBitvectorTheory,
 }
 
 #[derive(Debug, Clone)]
@@ -126,9 +128,11 @@ fn check_term(assumptions: &[Expr], goal: &Expr, term: &ProofTerm) -> bool {
             } => check_term(assumptions, right, sub),
             _ => false,
         },
-        ProofTerm::ByLinearDiffLogic | ProofTerm::ByIntervalArith => {
-            diff_logic_entails(assumptions, goal)
+        ProofTerm::ByLinearDiffLogic => diff_logic_entails(assumptions, goal),
+        ProofTerm::ByIntervalArith => {
+            diff_logic_entails(assumptions, goal) || interval_arith_entails(assumptions, goal)
         }
+        ProofTerm::ByBitvectorTheory => bv_theory_entails(assumptions, goal),
     }
 }
 
@@ -181,6 +185,16 @@ fn eval_ground_int(e: &Expr) -> Option<i64> {
             op: UnOp::Neg,
             expr,
         } => eval_ground_int(expr)?.checked_neg(),
+        ExprKind::Unary {
+            op: UnOp::BitNot,
+            expr,
+        } => Some(!eval_ground_int(expr)?),
+        ExprKind::BitSlice { base, hi, lo } => {
+            let v = eval_ground_int(base)? as u64;
+            let width = (*hi - *lo + 1) as u32;
+            let mask = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
+            Some(((v >> (*lo as u32)) & mask) as i64)
+        }
         ExprKind::Binary { op, left, right } => {
             let l = eval_ground_int(left)?;
             let r = eval_ground_int(right)?;
@@ -188,12 +202,384 @@ fn eval_ground_int(e: &Expr) -> Option<i64> {
                 BinOp::Add => l.checked_add(r),
                 BinOp::Sub => l.checked_sub(r),
                 BinOp::Mul => l.checked_mul(r),
+                BinOp::WrapAdd => Some(l.wrapping_add(r)),
+                BinOp::WrapSub => Some(l.wrapping_sub(r)),
+                BinOp::WrapMul => Some(l.wrapping_mul(r)),
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitXor => Some(l ^ r),
+                BinOp::Shl => Some(l.wrapping_shl((r & 63) as u32)),
+                BinOp::Shr => Some(((l as u64).wrapping_shr((r & 63) as u32)) as i64),
                 BinOp::Div if r != 0 => l.checked_div(r),
                 BinOp::Mod if r != 0 => l.checked_rem(r),
                 _ => None,
             }
         }
         _ => None,
+    }
+}
+
+/// Extract sound known-bits range bounds `(lo, hi)` for bitvector expressions:
+/// - `x & mask` (mask >= 0) => `0 <= (x & mask) <= mask`
+/// - `word[hi..lo]` => `0 <= word[hi..lo] <= (1 << width) - 1`
+/// - `(x & mask) >> k` => `0 <= ... <= mask >> k`
+pub fn bv_known_range(e: &Expr) -> Option<(i64, i64)> {
+    if let Some(c) = eval_ground_int(e) {
+        return Some((c, c));
+    }
+    match &e.kind {
+        ExprKind::BitSlice { hi, lo, .. } => {
+            let width = (*hi - *lo + 1) as u32;
+            if width < 63 {
+                Some((0, (1i64 << width) - 1))
+            } else {
+                None
+            }
+        }
+        ExprKind::Binary { op: BinOp::BitAnd, left, right } => {
+            if let Some(m) = eval_ground_int(right) {
+                if m >= 0 {
+                    return Some((0, m));
+                }
+            }
+            if let Some(m) = eval_ground_int(left) {
+                if m >= 0 {
+                    return Some((0, m));
+                }
+            }
+            None
+        }
+        ExprKind::Binary { op: BinOp::Shr, left, right } => {
+            let sh = eval_ground_int(right)?;
+            if !(0..63).contains(&sh) {
+                return None;
+            }
+            let (lo, hi) = bv_known_range(left)?;
+            if lo >= 0 {
+                Some((lo >> sh, hi >> sh))
+            } else {
+                None
+            }
+        }
+        ExprKind::Binary { op: BinOp::Add | BinOp::WrapAdd, left, right } => {
+            let (l0, l1) = bv_known_range(left)?;
+            let (r0, r1) = bv_known_range(right)?;
+            Some((l0.checked_add(r0)?, l1.checked_add(r1)?))
+        }
+        _ => None,
+    }
+}
+
+/// Exact structural Linear-MBA minterm evaluator over Z_{2^64} for up to 3 variables
+/// inside the tiny proof kernel — proves identities like `(a ^ b) + 2*(a & b) == a + b`
+/// and `~(~a | ~b) == a & b` with zero external SMT dependencies!
+fn collect_bv_vars(e: &Expr, vars: &mut Vec<String>) -> bool {
+    match &e.kind {
+        ExprKind::Var(v) => {
+            if !vars.iter().any(|x| x == v) {
+                if vars.len() >= 3 { return false; }
+                vars.push(v.clone());
+            }
+            true
+        }
+        ExprKind::IntLit(_) => true,
+        ExprKind::Unary { op: UnOp::BitNot | UnOp::Neg, expr } => collect_bv_vars(expr, vars),
+        ExprKind::Binary {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::WrapAdd | BinOp::WrapSub | BinOp::WrapMul
+                | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor,
+            left,
+            right,
+        } => collect_bv_vars(left, vars) && collect_bv_vars(right, vars),
+        _ => false,
+    }
+}
+
+#[derive(Clone)]
+struct KernelLinMba {
+    constant: i64,
+    coeffs: [i64; 8],
+    m: usize,
+}
+
+impl KernelLinMba {
+    fn normalize(&mut self) {
+        let d = self.coeffs[0];
+        if d != 0 {
+            self.constant = self.constant.wrapping_sub(d);
+            for k in 0..self.m {
+                self.coeffs[k] = self.coeffs[k].wrapping_sub(d);
+            }
+        }
+    }
+    fn is_const(&self) -> Option<i64> {
+        let mut c = self.clone();
+        c.normalize();
+        if (0..c.m).all(|k| c.coeffs[k] == 0) { Some(c.constant) } else { None }
+    }
+    fn to_bits(&self) -> Option<[u8; 8]> {
+        let d = self.constant;
+        let mut bits = [0u8; 8];
+        for k in 0..self.m {
+            let v = self.coeffs[k].wrapping_sub(d);
+            if v == 0 { bits[k] = 0; }
+            else if v == 1 { bits[k] = 1; }
+            else { return None; }
+        }
+        Some(bits)
+    }
+}
+
+fn eval_kernel_lin_mba(e: &Expr, vars: &[String], m: usize) -> Option<KernelLinMba> {
+    match &e.kind {
+        ExprKind::IntLit(v) => Some(KernelLinMba { constant: *v, coeffs: [0; 8], m }),
+        ExprKind::Var(name) => {
+            let idx = vars.iter().position(|v| v == name)?;
+            let mut coeffs = [0i64; 8];
+            for k in 0..m {
+                if ((k >> idx) & 1) != 0 { coeffs[k] = 1; }
+            }
+            Some(KernelLinMba { constant: 0, coeffs, m })
+        }
+        ExprKind::Unary { op, expr } => {
+            let x = eval_kernel_lin_mba(expr, vars, m)?;
+            match op {
+                UnOp::Neg => {
+                    let mut coeffs = [0i64; 8];
+                    for k in 0..m { coeffs[k] = x.coeffs[k].wrapping_neg(); }
+                    Some(KernelLinMba { constant: x.constant.wrapping_neg(), coeffs, m })
+                }
+                UnOp::BitNot => {
+                    let bits = x.to_bits()?;
+                    let mut coeffs = [0i64; 8];
+                    for k in 0..m { coeffs[k] = (1 - bits[k]) as i64; }
+                    Some(KernelLinMba { constant: 0, coeffs, m })
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let a = eval_kernel_lin_mba(left, vars, m)?;
+            let b = eval_kernel_lin_mba(right, vars, m)?;
+            match op {
+                BinOp::Add | BinOp::WrapAdd => {
+                    let mut coeffs = [0i64; 8];
+                    for k in 0..m { coeffs[k] = a.coeffs[k].wrapping_add(b.coeffs[k]); }
+                    Some(KernelLinMba { constant: a.constant.wrapping_add(b.constant), coeffs, m })
+                }
+                BinOp::Sub | BinOp::WrapSub => {
+                    let mut coeffs = [0i64; 8];
+                    for k in 0..m { coeffs[k] = a.coeffs[k].wrapping_sub(b.coeffs[k]); }
+                    Some(KernelLinMba { constant: a.constant.wrapping_sub(b.constant), coeffs, m })
+                }
+                BinOp::Mul | BinOp::WrapMul => {
+                    if let Some(c) = a.is_const() {
+                        let mut coeffs = [0i64; 8];
+                        for k in 0..m { coeffs[k] = b.coeffs[k].wrapping_mul(c); }
+                        Some(KernelLinMba { constant: b.constant.wrapping_mul(c), coeffs, m })
+                    } else if let Some(c) = b.is_const() {
+                        let mut coeffs = [0i64; 8];
+                        for k in 0..m { coeffs[k] = a.coeffs[k].wrapping_mul(c); }
+                        Some(KernelLinMba { constant: a.constant.wrapping_mul(c), coeffs, m })
+                    } else {
+                        None
+                    }
+                }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                    let ba = a.to_bits()?;
+                    let bb = b.to_bits()?;
+                    let mut coeffs = [0i64; 8];
+                    for k in 0..m {
+                        coeffs[k] = match op {
+                            BinOp::BitAnd => (ba[k] & bb[k]) as i64,
+                            BinOp::BitOr => (ba[k] | bb[k]) as i64,
+                            _ => (ba[k] ^ bb[k]) as i64,
+                        };
+                    }
+                    Some(KernelLinMba { constant: 0, coeffs, m })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Offline Bitvector (`QF_BV`) entailment checker:
+/// 1) Injects known-bits range facts (`0 <= (x & mask) <= mask`, `0 <= w[hi..lo] <= 2^k - 1`) into difference-logic closure
+/// 2) Proves exact 1..=3 variable Linear-MBA / bitwise equalities (`lhs == rhs`) via minterm normalization.
+pub fn bv_theory_entails(assumptions: &[Expr], goal: &Expr) -> bool {
+    // 1. Exact Linear-MBA equality check (`lhs == rhs`)
+    if let ExprKind::Binary { op: BinOp::Eq, left, right } = &goal.kind {
+        let mut vars = Vec::new();
+        if collect_bv_vars(left, &mut vars) && collect_bv_vars(right, &mut vars) && !vars.is_empty() && vars.len() <= 3 {
+            let m = 1usize << vars.len();
+            if let (Some(mut la), Some(mut lb)) = (eval_kernel_lin_mba(left, &vars, m), eval_kernel_lin_mba(right, &vars, m)) {
+                la.normalize();
+                lb.normalize();
+                if la.constant == lb.constant && (0..m).all(|k| la.coeffs[k] == lb.coeffs[k]) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Augment assumptions with sound known-bits bounds for every bitvector sub-expression in `goal` and `assumptions`
+    let mut aug = assumptions.to_vec();
+    let mut bv_exprs = Vec::new();
+    collect_bv_subexprs(goal, &mut bv_exprs);
+    for a in assumptions {
+        collect_bv_subexprs(a, &mut bv_exprs);
+    }
+    for sub in bv_exprs {
+        if let Some((lo, hi)) = bv_known_range(&sub) {
+            aug.push(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    left: Box::new(sub.clone()),
+                    right: Box::new(Expr { kind: ExprKind::IntLit(lo), span: sub.span }),
+                },
+                span: sub.span,
+            });
+            aug.push(Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Le,
+                    left: Box::new(sub.clone()),
+                    right: Box::new(Expr { kind: ExprKind::IntLit(hi), span: sub.span }),
+                },
+                span: sub.span,
+            });
+        }
+    }
+    diff_logic_entails(&aug, goal)
+}
+
+fn collect_bv_subexprs(e: &Expr, out: &mut Vec<Expr>) {
+    if bv_known_range(e).is_some() && !matches!(e.kind, ExprKind::IntLit(_)) {
+        out.push(e.clone());
+    }
+    match &e.kind {
+        ExprKind::Binary { left, right, .. } => {
+            collect_bv_subexprs(left, out);
+            collect_bv_subexprs(right, out);
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::BitSlice { base: expr, .. } => {
+            collect_bv_subexprs(expr, out);
+        }
+        _ => {}
+    }
+}
+
+/// Sound interval-arithmetic entailment checker (handles multi-variable linear/non-linear bounds
+/// like `a >= 0 && b >= 0 |- (a + b) >= 0` or `a >= 1 && b >= 1 |- a * b >= 1`).
+pub fn interval_arith_entails(assumptions: &[Expr], goal: &Expr) -> bool {
+    let mut flat = Vec::new();
+    for a in assumptions {
+        flatten_conj(a, &mut flat);
+    }
+    let mut bounds: BTreeMap<String, (Option<i128>, Option<i128>)> = BTreeMap::new();
+    for a in &flat {
+        if let ExprKind::Binary { op, left, right } = &a.kind {
+            if let Some(c) = eval_ground_int(right) {
+                let k = left.pretty();
+                let entry = bounds.entry(k).or_insert((None, None));
+                let c = c as i128;
+                match op {
+                    BinOp::Ge => entry.0 = Some(entry.0.map_or(c, |lo| lo.max(c))),
+                    BinOp::Gt => entry.0 = Some(entry.0.map_or(c + 1, |lo| lo.max(c + 1))),
+                    BinOp::Le => entry.1 = Some(entry.1.map_or(c, |hi| hi.min(c))),
+                    BinOp::Lt => entry.1 = Some(entry.1.map_or(c - 1, |hi| hi.min(c - 1))),
+                    BinOp::Eq => {
+                        entry.0 = Some(entry.0.map_or(c, |lo| lo.max(c)));
+                        entry.1 = Some(entry.1.map_or(c, |hi| hi.min(c)));
+                    }
+                    _ => {}
+                }
+            } else if let Some(c) = eval_ground_int(left) {
+                let k = right.pretty();
+                let entry = bounds.entry(k).or_insert((None, None));
+                let c = c as i128;
+                match op {
+                    BinOp::Le => entry.0 = Some(entry.0.map_or(c, |lo| lo.max(c))),
+                    BinOp::Lt => entry.0 = Some(entry.0.map_or(c + 1, |lo| lo.max(c + 1))),
+                    BinOp::Ge => entry.1 = Some(entry.1.map_or(c, |hi| hi.min(c))),
+                    BinOp::Gt => entry.1 = Some(entry.1.map_or(c - 1, |hi| hi.min(c - 1))),
+                    BinOp::Eq => {
+                        entry.0 = Some(entry.0.map_or(c, |lo| lo.max(c)));
+                        entry.1 = Some(entry.1.map_or(c, |hi| hi.min(c)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let ExprKind::Binary { op, left, right } = &goal.kind else {
+        return false;
+    };
+    let (l_lo, l_hi) = eval_interval(left, &bounds);
+    let (r_lo, r_hi) = eval_interval(right, &bounds);
+    match op {
+        BinOp::Ge => matches!((l_lo, r_hi), (Some(a), Some(b)) if a >= b),
+        BinOp::Gt => matches!((l_lo, r_hi), (Some(a), Some(b)) if a > b),
+        BinOp::Le => matches!((l_hi, r_lo), (Some(a), Some(b)) if a <= b),
+        BinOp::Lt => matches!((l_hi, r_lo), (Some(a), Some(b)) if a < b),
+        BinOp::Ne => {
+            matches!((l_lo, r_hi), (Some(a), Some(b)) if a > b)
+                || matches!((l_hi, r_lo), (Some(a), Some(b)) if a < b)
+        }
+        BinOp::Eq => {
+            matches!((l_lo, l_hi, r_lo, r_hi), (Some(a0), Some(a1), Some(b0), Some(b1)) if a0 == a1 && b0 == b1 && a0 == b0)
+        }
+        _ => false,
+    }
+}
+
+fn eval_interval(
+    e: &Expr,
+    bounds: &BTreeMap<String, (Option<i128>, Option<i128>)>,
+) -> (Option<i128>, Option<i128>) {
+    if let Some(c) = eval_ground_int(e) {
+        return (Some(c as i128), Some(c as i128));
+    }
+    if let Some((lo, hi)) = bv_known_range(e) {
+        return (Some(lo as i128), Some(hi as i128));
+    }
+    if let Some(&b) = bounds.get(&e.pretty()) {
+        return b;
+    }
+    match &e.kind {
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => {
+            let (lo, hi) = eval_interval(expr, bounds);
+            (hi.map(|x| -x), lo.map(|x| -x))
+        }
+        ExprKind::Binary { op, left, right } => {
+            let (l0, l1) = eval_interval(left, bounds);
+            let (r0, r1) = eval_interval(right, bounds);
+            match op {
+                BinOp::Add => (
+                    l0.zip(r0).and_then(|(a, b)| a.checked_add(b)),
+                    l1.zip(r1).and_then(|(a, b)| a.checked_add(b)),
+                ),
+                BinOp::Sub => (
+                    l0.zip(r1).and_then(|(a, b)| a.checked_sub(b)),
+                    l1.zip(r0).and_then(|(a, b)| a.checked_sub(b)),
+                ),
+                BinOp::Mul => match (l0, l1, r0, r1) {
+                    (Some(a0), Some(a1), Some(b0), Some(b1)) => {
+                        let prods = [a0 * b0, a0 * b1, a1 * b0, a1 * b1];
+                        (prods.into_iter().min(), prods.into_iter().max())
+                    }
+                    (Some(a0), _, Some(b0), _) if a0 >= 0 && b0 >= 0 => {
+                        (a0.checked_mul(b0), None)
+                    }
+                    _ => (None, None),
+                },
+                _ => (None, None),
+            }
+        }
+        _ => (None, None),
     }
 }
 

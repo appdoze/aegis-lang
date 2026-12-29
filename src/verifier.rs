@@ -1,8 +1,8 @@
 use crate::ast::*;
 use crate::checker::{eval_expr_pure, CheckSummary, EvalVal};
 use crate::kernel::{
-    diff_logic_entails, verify_certificate, KernelVerdict, ProofCertificate, ProofObligation,
-    ProofTerm,
+    bv_theory_entails, diff_logic_entails, verify_certificate, KernelVerdict, ProofCertificate,
+    ProofObligation, ProofTerm,
 };
 use crate::span::{Diagnostic, JsonValue, Span};
 use std::collections::{BTreeMap, BTreeSet};
@@ -310,6 +310,14 @@ fn has_assertions_or_indexing(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
+            Stmt::IndexAssign { .. } => return true,
+            Stmt::Match { scrutinee, arms, .. } => {
+                if expr_has_index_or_div(scrutinee)
+                    || arms.iter().any(|a| has_assertions_or_indexing(&a.body))
+                {
+                    return true;
+                }
+            }
             Stmt::Return { value: Some(v), .. } => {
                 if expr_has_index_or_div(v) {
                     return true;
@@ -440,8 +448,8 @@ fn verify_function(
                 }
             }
         }
-        // Slice length is always >= 0
-        if matches!(p.ty, TypeExpr::Slice(_)) {
+        // Slice length is always >= 0 (for both `[T]` and `mut [T]`)
+        if matches!(p.ty, TypeExpr::Slice(_) | TypeExpr::MutSlice(_)) {
             let len_call = make_len_call(&p.name, p.span);
             base_assumptions.push(make_bin(BinOp::Ge, len_call, make_int(0, p.span), p.span));
         }
@@ -465,7 +473,9 @@ fn verify_function(
     for p in &f.params {
         match p.ty {
             TypeExpr::Bool => smt2_lines.push(format!("(declare-const {} Bool)", p.name)),
-            TypeExpr::Slice(_) => smt2_lines.push(format!("(declare-const len_{} Int)", p.name)),
+            TypeExpr::Slice(_) | TypeExpr::MutSlice(_) => {
+                smt2_lines.push(format!("(declare-const len_{} Int)", p.name))
+            }
             _ => smt2_lines.push(format!("(declare-const {} Int)", p.name)),
         }
     }
@@ -794,6 +804,38 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                     path.env.insert(target.clone(), sym_val);
                     next_paths.push(path);
                 }
+                Stmt::IndexAssign {
+                    target,
+                    index,
+                    value,
+                    span,
+                } => {
+                    let sym_idx = substitute_expr(index, &path.env);
+                    let sym_val = substitute_expr(value, &path.env);
+                    collect_expr_checks(&sym_idx, &path.conds, &mut path.checks);
+                    collect_expr_checks(&sym_val, &path.conds, &mut path.checks);
+                    path.checks.push((
+                        path.conds.clone(),
+                        SafetyCheck::Bounds {
+                            base: make_var(target, *span),
+                            index: sym_idx,
+                            span: *span,
+                        },
+                    ));
+                    next_paths.push(path);
+                }
+                Stmt::Match {
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    let sym_scr = substitute_expr(scrutinee, &path.env);
+                    collect_expr_checks(&sym_scr, &path.conds, &mut path.checks);
+                    for arm in arms {
+                        let arm_out = sym_exec_block(&arm.body, vec![path.clone()]);
+                        next_paths.extend(arm_out);
+                    }
+                }
                 Stmt::Assert { cond, span } => {
                     let sym_cond = substitute_expr(cond, &path.env);
                     path.checks
@@ -847,9 +889,17 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                     body,
                     span,
                 } => {
+                    // Auto-synthesize loop invariant if omitted and a standard counter/bound pattern is detected!
+                    let synth_inv = if invariant.is_none() {
+                        synth_loop_invariant(cond, body, &path.env, *span)
+                    } else {
+                        None
+                    };
+                    let eff_inv = invariant.as_ref().or(synth_inv.as_ref());
+
                     // Sound Hoare-logic loop verification:
                     // 1) Base case: prove invariant holds on loop entry
-                    if let Some(inv) = invariant {
+                    if let Some(inv) = eff_inv {
                         let entry_inv = substitute_expr(inv, &path.env);
                         path.checks.push((
                             path.conds.clone(),
@@ -876,7 +926,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                         .collect();
 
                     let loop_cond = substitute_expr(cond, &loop_env);
-                    let loop_inv = invariant.as_ref().map(|inv| substitute_expr(inv, &loop_env));
+                    let loop_inv = eff_inv.map(|inv| substitute_expr(inv, &loop_env));
 
                     // 3) Arbitrary iteration body check under [base_conds, invariant, cond]
                     let mut body_conds = base_conds.clone();
@@ -897,7 +947,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                         path.checks.extend(bp.checks);
                         // 4) Inductive step: prove invariant still holds after body executes
                         if bp.ret.is_none() {
-                            if let Some(inv) = invariant {
+                            if let Some(inv) = eff_inv {
                                 let step_inv = substitute_expr(inv, &bp.env);
                                 path.checks.push((
                                     bp.conds.clone(),
@@ -976,6 +1026,7 @@ fn expr_mentions_any(e: &Expr, vars: &BTreeSet<String>) -> bool {
         ExprKind::Binary { left, right, .. } => {
             expr_mentions_any(left, vars) || expr_mentions_any(right, vars)
         }
+        ExprKind::BitSlice { base, .. } => expr_mentions_any(base, vars),
         ExprKind::Index { base, index } => {
             expr_mentions_any(base, vars) || expr_mentions_any(index, vars)
         }
@@ -999,6 +1050,9 @@ fn collect_expr_checks(
     checks: &mut Vec<(Vec<Expr>, SafetyCheck)>,
 ) {
     match &expr.kind {
+        ExprKind::BitSlice { base, .. } => {
+            collect_expr_checks(base, conds, checks);
+        }
         ExprKind::Index { base, index } => {
             collect_expr_checks(base, conds, checks);
             collect_expr_checks(index, conds, checks);
@@ -1092,7 +1146,73 @@ pub fn prove_goal(assumptions: &[Expr], goal: &Expr) -> Option<ProofTerm> {
     if diff_logic_entails(assumptions, goal) {
         return Some(ProofTerm::ByLinearDiffLogic);
     }
+    if crate::kernel::interval_arith_entails(assumptions, goal) {
+        return Some(ProofTerm::ByIntervalArith);
+    }
+    if bv_theory_entails(assumptions, goal) {
+        return Some(ProofTerm::ByBitvectorTheory);
+    }
     None
+}
+
+/// Automatically synthesize a candidate Hoare loop invariant from common loop shapes:
+/// - `while i < bound { ... i = i + 1 ... }` -> `i >= 0 && i <= bound`
+/// - `while lo < hi { ... lo = lo + 1; hi = hi - 1 ... }` -> `lo >= 0 && hi <= len && lo <= hi`
+pub fn synth_loop_invariant(
+    cond: &Expr,
+    body: &[Stmt],
+    init_env: &BTreeMap<String, Expr>,
+    span: Span,
+) -> Option<Expr> {
+    if let ExprKind::Binary { op: BinOp::Lt, left, right } = &cond.kind {
+        if let ExprKind::Var(idx_var) = &left.kind {
+            let incremented = body.iter().any(|s| match s {
+                Stmt::Assign { target, value, .. } if target == idx_var => matches!(
+                    &value.kind,
+                    ExprKind::Binary { op: BinOp::Add, left: l, right: r }
+                        if matches!(&l.kind, ExprKind::Var(v) if v == idx_var)
+                        && matches!(r.kind, ExprKind::IntLit(1))
+                ),
+                _ => false,
+            });
+            let init_non_neg = init_env
+                .get(idx_var)
+                .map(|e| matches!(e.kind, ExprKind::IntLit(n) if n >= 0))
+                .unwrap_or(false);
+            if incremented && init_non_neg {
+                let ge0 = make_bin(BinOp::Ge, make_var(idx_var, span), make_int(0, span), span);
+                let le_bound = make_bin(BinOp::Le, make_var(idx_var, span), (**right).clone(), span);
+                return Some(make_bin(BinOp::And, ge0, le_bound, span));
+            }
+        }
+    }
+    None
+}
+
+/// Inspect all `while` loops in a program and return synthesized candidate invariants `(fn_name, line, invariant_text)`.
+pub fn synthesize_invariants_for_program(prog: &Program) -> Vec<(String, usize, String)> {
+    let mut out = Vec::new();
+    for item in &prog.items {
+        if let Item::Function(f) = item {
+            let mut env = BTreeMap::new();
+            for s in &f.body {
+                match s {
+                    Stmt::Let { name, value, .. } => {
+                        env.insert(name.clone(), value.clone());
+                    }
+                    Stmt::While { cond, invariant, body, span } => {
+                        if let Some(inv) = invariant {
+                            out.push((f.name.clone(), span.line, inv.pretty()));
+                        } else if let Some(syn) = synth_loop_invariant(cond, body, &env, *span) {
+                            out.push((f.name.clone(), span.line, syn.pretty()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Systematic boundary + grid search to produce a **minimal concrete counterexample**
@@ -1302,6 +1422,14 @@ fn substitute_expr(e: &Expr, env: &BTreeMap<String, Expr>) -> Expr {
             },
             span: e.span,
         },
+        ExprKind::BitSlice { base, hi, lo } => Expr {
+            kind: ExprKind::BitSlice {
+                base: Box::new(substitute_expr(base, env)),
+                hi: *hi,
+                lo: *lo,
+            },
+            span: e.span,
+        },
         ExprKind::Index { base, index } => Expr {
             kind: ExprKind::Index {
                 base: Box::new(substitute_expr(base, env)),
@@ -1444,16 +1572,25 @@ fn expr_to_smt2(e: &Expr) -> String {
         ExprKind::Unary { op, expr } => match op {
             UnOp::Neg => format!("(- {})", expr_to_smt2(expr)),
             UnOp::Not => format!("(not {})", expr_to_smt2(expr)),
+            UnOp::BitNot => format!("(bvnot {})", expr_to_smt2(expr)),
         },
+        ExprKind::BitSlice { base, hi, lo } => {
+            format!("((_ extract {} {}) {})", hi, lo, expr_to_smt2(base))
+        }
         ExprKind::Binary { op, left, right } => {
             let l = expr_to_smt2(left);
             let r = expr_to_smt2(right);
             match op {
-                BinOp::Add => format!("(+ {} {})", l, r),
-                BinOp::Sub => format!("(- {} {})", l, r),
-                BinOp::Mul => format!("(* {} {})", l, r),
+                BinOp::Add | BinOp::WrapAdd => format!("(+ {} {})", l, r),
+                BinOp::Sub | BinOp::WrapSub => format!("(- {} {})", l, r),
+                BinOp::Mul | BinOp::WrapMul => format!("(* {} {})", l, r),
                 BinOp::Div => format!("(div {} {})", l, r),
                 BinOp::Mod => format!("(mod {} {})", l, r),
+                BinOp::BitAnd => format!("(bvand {} {})", l, r),
+                BinOp::BitOr => format!("(bvor {} {})", l, r),
+                BinOp::BitXor => format!("(bvxor {} {})", l, r),
+                BinOp::Shl => format!("(bvshl {} {})", l, r),
+                BinOp::Shr => format!("(bvlshr {} {})", l, r),
                 BinOp::Eq => format!("(= {} {})", l, r),
                 BinOp::Ne => format!("(not (= {} {}))", l, r),
                 BinOp::Lt => format!("(< {} {})", l, r),

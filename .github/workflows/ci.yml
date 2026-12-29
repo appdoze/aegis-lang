@@ -42,6 +42,13 @@ jobs:
           cargo run --quiet -- build apps/aegis_stream/stream_core.ag --spec apps/aegis_stream/stream_core.spec.ag --impl-only --out target/aegis_stream_out --emit-smt
           rustc -O apps/aegis_stream/bench_harness.rs -o target/aegis_stream_out/aegis_stream_bench
 
+      - name: Verify Binary Kernel v0.3 showcase (QF_BV, Linear-MBA, layout_binary, mut slices, Untrusted<T>, rustc)
+        run: |
+          cargo run --quiet -- check examples/binary_kernel.ag --bce-lines
+          cargo run --quiet -- synth-invariant examples/binary_kernel.ag
+          cargo run --quiet -- build examples/binary_kernel.ag --out target/aegis_v03_out --emit-smt
+          rustc --crate-type lib target/aegis_v03_out/generated.rs -o target/aegis_v03_out/libaegis_v03.rlib
+
       - name: Lower to Rust, emit trust.json + SMT-LIB2, and compile with rustc
         run: |
           cargo run --quiet -- build examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --out target/aegis_out --emit-smt

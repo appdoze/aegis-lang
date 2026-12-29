@@ -109,7 +109,11 @@ fn generate_mutants(f: &Function) -> Vec<(String, Function)> {
 
     // 1. Constant-return adversarial mutants (catches tautologies like `ensures { true }` or `ensures { result >= 0 }`)
     match f.ret_ty {
-        TypeExpr::Int | TypeExpr::UInt | TypeExpr::Named(_) => {
+        TypeExpr::Int
+        | TypeExpr::UInt
+        | TypeExpr::FixedInt { .. }
+        | TypeExpr::EndianInt { .. }
+        | TypeExpr::Named(_) => {
             for c in [0i64, 1, 42] {
                 let mut m = f.clone();
                 m.body = vec![Stmt::Return {

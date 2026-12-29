@@ -71,6 +71,7 @@ enum SimVal {
     Bool(bool),
     Str(String),
     Arr(Vec<SimVal>),
+    Variant(String, String, Vec<SimVal>),
     Unit,
 }
 
@@ -83,6 +84,14 @@ impl std::fmt::Display for SimVal {
             SimVal::Arr(xs) => {
                 let parts: Vec<String> = xs.iter().map(|x| x.to_string()).collect();
                 write!(f, "[{}]", parts.join(", "))
+            }
+            SimVal::Variant(e, v, args) => {
+                if args.is_empty() {
+                    write!(f, "{}::{}", e, v)
+                } else {
+                    let parts: Vec<String> = args.iter().map(|x| x.to_string()).collect();
+                    write!(f, "{}::{}({})", e, v, parts.join(", "))
+                }
             }
             SimVal::Unit => write!(f, "()"),
         }
@@ -217,6 +226,55 @@ impl<'a> SimRuntime<'a> {
                     let v = self.eval_expr(value, env)?;
                     env.insert(target.clone(), v);
                 }
+                Stmt::IndexAssign {
+                    target,
+                    index,
+                    value,
+                    ..
+                } => {
+                    let idx_v = self.eval_expr(index, env)?;
+                    let val_v = self.eval_expr(value, env)?;
+                    let SimVal::Int(idx) = idx_v else {
+                        return Err("slice index must be integer".into());
+                    };
+                    if let Some(SimVal::Arr(xs)) = env.get_mut(target) {
+                        if idx < 0 || (idx as usize) >= xs.len() {
+                            return Err(format!("index {} out of bounds (len {})", idx, xs.len()));
+                        }
+                        xs[idx as usize] = val_v;
+                    } else {
+                        return Err(format!("'{}' is not an indexable slice", target));
+                    }
+                }
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    let sv = self.eval_expr(scrutinee, env)?;
+                    for arm in arms {
+                        let matched = match (&arm.pattern, &sv) {
+                            (Pattern::Wildcard, _) => true,
+                            (Pattern::IntLit(n), SimVal::Int(v)) => *n == *v,
+                            (Pattern::BoolLit(b), SimVal::Bool(v)) => *b == *v,
+                            (Pattern::Variant { variant, bindings, .. }, SimVal::Variant(_, vv, args)) => {
+                                if variant == vv {
+                                    for (b, a) in bindings.iter().zip(args.iter()) {
+                                        env.insert(b.clone(), a.clone());
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if matched {
+                            if let Some(r) = self.exec_block(&arm.body, env)? {
+                                return Ok(Some(r));
+                            }
+                            break;
+                        }
+                    }
+                }
                 Stmt::Assert { cond, span } => {
                     let v = self.eval_expr(cond, env)?;
                     if v != SimVal::Bool(true) {
@@ -321,8 +379,33 @@ impl<'a> SimRuntime<'a> {
                 match (op, v) {
                     (UnOp::Neg, SimVal::Int(n)) => Ok(SimVal::Int(-n)),
                     (UnOp::Not, SimVal::Bool(b)) => Ok(SimVal::Bool(!b)),
+                    (UnOp::BitNot, SimVal::Int(n)) => Ok(SimVal::Int(!n)),
                     _ => Err("invalid unary operand".into()),
                 }
+            }
+            ExprKind::BitSlice { base, hi, lo } => {
+                let SimVal::Int(v) = self.eval_expr(base, env)? else {
+                    return Err("bit-slice expects integer".into());
+                };
+                let width = hi.saturating_sub(*lo) + 1;
+                let mask = if width >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << width) - 1
+                };
+                let extracted = ((v as u64) >> (*lo as u32)) & mask;
+                Ok(SimVal::Int(extracted as i64))
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+            } => {
+                let mut evals = Vec::new();
+                for a in args {
+                    evals.push(self.eval_expr(a, env)?);
+                }
+                Ok(SimVal::Variant(enum_name.clone(), variant.clone(), evals))
             }
             ExprKind::Binary { op, left, right } => {
                 let l = self.eval_expr(left, env)?;
@@ -331,6 +414,24 @@ impl<'a> SimRuntime<'a> {
                     (BinOp::Add, SimVal::Int(a), SimVal::Int(b)) => Ok(SimVal::Int(a + b)),
                     (BinOp::Sub, SimVal::Int(a), SimVal::Int(b)) => Ok(SimVal::Int(a - b)),
                     (BinOp::Mul, SimVal::Int(a), SimVal::Int(b)) => Ok(SimVal::Int(a * b)),
+                    (BinOp::WrapAdd, SimVal::Int(a), SimVal::Int(b)) => {
+                        Ok(SimVal::Int(a.wrapping_add(b)))
+                    }
+                    (BinOp::WrapSub, SimVal::Int(a), SimVal::Int(b)) => {
+                        Ok(SimVal::Int(a.wrapping_sub(b)))
+                    }
+                    (BinOp::WrapMul, SimVal::Int(a), SimVal::Int(b)) => {
+                        Ok(SimVal::Int(a.wrapping_mul(b)))
+                    }
+                    (BinOp::BitAnd, SimVal::Int(a), SimVal::Int(b)) => Ok(SimVal::Int(a & b)),
+                    (BinOp::BitOr, SimVal::Int(a), SimVal::Int(b)) => Ok(SimVal::Int(a | b)),
+                    (BinOp::BitXor, SimVal::Int(a), SimVal::Int(b)) => Ok(SimVal::Int(a ^ b)),
+                    (BinOp::Shl, SimVal::Int(a), SimVal::Int(b)) => {
+                        Ok(SimVal::Int(a.wrapping_shl((b & 63) as u32)))
+                    }
+                    (BinOp::Shr, SimVal::Int(a), SimVal::Int(b)) => {
+                        Ok(SimVal::Int(((a as u64).wrapping_shr((b & 63) as u32)) as i64))
+                    }
                     (BinOp::Div, SimVal::Int(a), SimVal::Int(b)) => {
                         if b == 0 {
                             Err("division by zero".into())

@@ -3,7 +3,10 @@
 /// `aegis_context`, `aegis_audit_spec`, and `aegis_sim` directly as tools.
 use crate::sim::SimConfig;
 use crate::span::{parse_json, JsonValue};
-use crate::{run_audit_source, run_check_source, run_context_source, run_sim_source};
+use crate::{
+    run_audit_source, run_build_source, run_check_source, run_context_source, run_sim_source,
+    run_synth_invariants_source,
+};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
@@ -42,7 +45,7 @@ pub fn handle_mcp_request(raw: &str) -> JsonValue {
             caps.insert("tools".into(), JsonValue::Obj(BTreeMap::new()));
             let mut info = BTreeMap::new();
             info.insert("name".into(), JsonValue::Str("aegis-oracle".into()));
-            info.insert("version".into(), JsonValue::Str("0.2.0".into()));
+            info.insert("version".into(), JsonValue::Str("0.3.0".into()));
             let mut res = BTreeMap::new();
             res.insert("protocolVersion".into(), JsonValue::Str("2024-11-05".into()));
             res.insert("capabilities".into(), JsonValue::Obj(caps));
@@ -66,6 +69,14 @@ pub fn handle_mcp_request(raw: &str) -> JsonValue {
                 tool_def(
                     "aegis_sim",
                     "Run deterministic effect simulation with fault injection and seed-reproducible failure traces.",
+                ),
+                tool_def(
+                    "aegis_synth_invariant",
+                    "Automatically synthesize Hoare loop invariants for while loops (counter/bounds patterns).",
+                ),
+                tool_def(
+                    "aegis_build",
+                    "Verify and emit zero-copy Rust code, trust receipt, and optional SMT2 obligations.",
                 ),
             ];
             let mut res = BTreeMap::new();
@@ -150,6 +161,39 @@ fn dispatch_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> JsonValue {
             match run_sim_source(source, fn_name, &cfg) {
                 Ok(out) => out.to_json(),
                 Err(e) => error_obj(&e),
+            }
+        }
+        "aegis_synth_invariant" => match run_synth_invariants_source(source) {
+            Ok(invs) => {
+                let mut arr = Vec::new();
+                for (fn_name, line, inv) in invs {
+                    let mut im = BTreeMap::new();
+                    im.insert("function".into(), JsonValue::Str(fn_name));
+                    im.insert("line".into(), JsonValue::Int(line as i64));
+                    im.insert("invariant".into(), JsonValue::Str(inv));
+                    arr.push(JsonValue::Obj(im));
+                }
+                let mut m = BTreeMap::new();
+                m.insert("invariants".into(), JsonValue::Arr(arr));
+                JsonValue::Obj(m)
+            }
+            Err(d) => d.to_json(),
+        },
+        "aegis_build" => {
+            let spec_src = match args.get("spec_source") {
+                Some(JsonValue::Str(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let impl_only = matches!(args.get("impl_only"), Some(JsonValue::Bool(true)));
+            match run_build_source(source, spec_src, impl_only) {
+                Ok((rust_code, receipt, _smt)) => {
+                    let mut m = BTreeMap::new();
+                    m.insert("ok".into(), JsonValue::Bool(true));
+                    m.insert("rust_code".into(), JsonValue::Str(rust_code));
+                    m.insert("trust_receipt".into(), receipt.to_json());
+                    JsonValue::Obj(m)
+                }
+                Err(outcome) => outcome.to_json(),
             }
         }
         other => error_obj(&format!("unknown tool '{}'", other)),
