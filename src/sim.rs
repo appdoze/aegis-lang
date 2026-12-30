@@ -472,6 +472,35 @@ impl<'a> SimRuntime<'a> {
                 }
             }
             ExprKind::EffectCall { effect, op, args } => {
+                // Blood/Goose structured concurrency race: run two isolated workers deterministically
+                if effect == "Worker" && op == "race" && args.len() >= 2 {
+                    let f1 = match &args[0].kind {
+                        ExprKind::Var(n) | ExprKind::StrLit(n) => n.clone(),
+                        _ => return Err("Worker.race expects function names".into()),
+                    };
+                    let f2 = match &args[1].kind {
+                        ExprKind::Var(n) | ExprKind::StrLit(n) => n.clone(),
+                        _ => return Err("Worker.race expects function names".into()),
+                    };
+                    // Deterministic coin flip on which worker wins the race first
+                    let order = if self.rng.next_u64() % 2 == 0 {
+                        (f1, f2)
+                    } else {
+                        (f2, f1)
+                    };
+                    let first_ok = self.spawn_contained_worker(&order.0, &[])?;
+                    if first_ok == SimVal::Bool(true) {
+                        self.trace.push(format!("Worker.race -> winner={}", order.0));
+                        return Ok(SimVal::Bool(true));
+                    }
+                    let second_ok = self.spawn_contained_worker(&order.1, &[])?;
+                    if second_ok == SimVal::Bool(true) {
+                        self.trace.push(format!("Worker.race -> winner={}", order.1));
+                        return Ok(SimVal::Bool(true));
+                    }
+                    self.trace.push("Worker.race -> BOTH_FAILED".into());
+                    return Ok(SimVal::Bool(false));
+                }
                 // Goose-inspired share-nothing isolated worker with contained fault recovery
                 if effect == "Worker" && op == "spawn_contained" {
                     let Some(first) = args.first() else {

@@ -49,6 +49,15 @@ jobs:
           cargo run --quiet -- build examples/binary_kernel.ag --out target/aegis_v03_out --emit-smt
           rustc --crate-type lib target/aegis_v03_out/generated.rs -o target/aegis_v03_out/libaegis_v03.rlib
 
+      - name: Verify v0.4.0 showcase (decreases termination, checked_overflow, forall, aegis.toml, proptest, lowering validation)
+        run: |
+          cargo run --quiet -- check --manifest examples/aegis.toml --bce-lines
+          cargo run --quiet -- proptest examples/v04_verified_engine.ag
+          cargo run --quiet -- sim examples/v04_verified_engine.ag --fn race_replicas --seeds 10
+          cargo run --quiet -- build --manifest examples/aegis.toml --out target/aegis_v04_out --emit-smt
+          rustc --crate-type lib target/aegis_v04_out/generated.rs -o target/aegis_v04_out/libv04.rlib
+          cat target/aegis_v04_out/trust.json
+
       - name: Lower to Rust, emit trust.json + SMT-LIB2, and compile with rustc
         run: |
           cargo run --quiet -- build examples/safe_math.ag --spec examples/safe_math.spec.ag --impl-only --out target/aegis_out --emit-smt

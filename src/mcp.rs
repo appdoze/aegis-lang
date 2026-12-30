@@ -1,11 +1,13 @@
 /// Native Compiler-as-an-Agent-Oracle MCP Server (`aegis mcp`).
 /// Speaks JSON-RPC 2.0 over stdio so AI coding agents can call `aegis_check`,
 /// `aegis_context`, `aegis_audit_spec`, and `aegis_sim` directly as tools.
+use crate::proptest::ProptestConfig;
 use crate::sim::SimConfig;
+use crate::smt_bridge::SolverMode;
 use crate::span::{parse_json, JsonValue};
 use crate::{
-    run_audit_source, run_build_source, run_check_source, run_context_source, run_sim_source,
-    run_synth_invariants_source,
+    run_audit_source, run_build_source, run_check_source_with_solver, run_context_source,
+    run_proptest_source, run_sim_source, run_synth_invariants_source,
 };
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -45,7 +47,7 @@ pub fn handle_mcp_request(raw: &str) -> JsonValue {
             caps.insert("tools".into(), JsonValue::Obj(BTreeMap::new()));
             let mut info = BTreeMap::new();
             info.insert("name".into(), JsonValue::Str("aegis-oracle".into()));
-            info.insert("version".into(), JsonValue::Str("0.3.0".into()));
+            info.insert("version".into(), JsonValue::Str("0.4.0".into()));
             let mut res = BTreeMap::new();
             res.insert("protocolVersion".into(), JsonValue::Str("2024-11-05".into()));
             res.insert("capabilities".into(), JsonValue::Obj(caps));
@@ -64,7 +66,11 @@ pub fn handle_mcp_request(raw: &str) -> JsonValue {
                 ),
                 tool_def(
                     "aegis_audit_spec",
-                    "Run specification mutation auditing to detect weak or tautological contracts (E_SPEC_TOO_WEAK).",
+                    "Run deep AST specification mutation auditing to detect weak or tautological contracts (E_SPEC_TOO_WEAK).",
+                ),
+                tool_def(
+                    "aegis_proptest",
+                    "Run shrinking property-based fuzz testing against requires/ensures contracts (including nonlinear math & forall) and return minimal counterexamples.",
                 ),
                 tool_def(
                     "aegis_sim",
@@ -119,7 +125,25 @@ fn dispatch_tool(name: &str, args: &BTreeMap<String, JsonValue>) -> JsonValue {
                 _ => None,
             };
             let impl_only = matches!(args.get("impl_only"), Some(JsonValue::Bool(true)));
-            run_check_source(source, spec_src, impl_only).to_json()
+            let solver = match args.get("solver") {
+                Some(JsonValue::Str(s)) => SolverMode::parse(s).unwrap_or(SolverMode::Builtin),
+                _ => SolverMode::Builtin,
+            };
+            run_check_source_with_solver(source, spec_src, impl_only, solver).to_json()
+        }
+        "aegis_proptest" => {
+            let fn_filter = match args.get("fn_name") {
+                Some(JsonValue::Str(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let mut cfg = ProptestConfig::default();
+            if let Some(JsonValue::Int(n)) = args.get("cases") {
+                cfg.cases = (*n).max(1) as usize;
+            }
+            match run_proptest_source(source, fn_filter, &cfg) {
+                Ok(res) => JsonValue::Arr(res.iter().map(|r| r.to_json()).collect()),
+                Err(e) => error_obj(&e),
+            }
         }
         "aegis_context" => {
             let fn_name = match args.get("fn_name") {

@@ -1,21 +1,21 @@
 # Aegis Current Status & Where It Shines Today
 
-This document gives a clear, evidence-backed snapshot of **where Aegis (`v0.3.0`) stands right now** and **what it already does demonstrably well** (for the flip side—gaps, TCB, and caveats—see [LIMITATIONS.md](LIMITATIONS.md)).
+This document gives a clear, evidence-backed snapshot of **where Aegis (`v0.4.0`) stands right now** and **what it already does demonstrably well** (for the flip side—gaps, TCB, and caveats—see [LIMITATIONS.md](LIMITATIONS.md)).
 
 ---
 
-## 1. Where Aegis Is At Currently (`v0.3.0`)
+## 1. Where Aegis Is At Currently (`v0.4.0`)
 
 Aegis is a **working, self-contained, zero-dependency compiler & verification prototype**—not yet production-ready, but far beyond a paper design:
 
 | Metric / Component | Current State |
 | :--- | :--- |
-| **Toolchain Bootstrap** | Pure `std` Rust (**0 external crates**), compiles offline in ~2–3s |
-| **Verification Pipeline** | Full **L0 → L3** ladder live: origin inference, typed & negative (`!Eff`) effects, `Untrusted<T>` taint firewall, refinements, exhaustive `match`, BFS model checker, Hoare-logic loop invariants + auto-synthesizer, difference-logic + interval + offline `QF_BV` bitvector/Linear-MBA solver, independent proof kernel (`src/kernel.rs`), and content-addressed `.aegis_proof_cache` |
-| **CLI Commands Live** | `check` (`--spec`, `--impl-only`, `--bce-lines`, `--no-cache`, `--json`), `audit-spec`, `context`, `sim`, `synth-invariant`, `cache [stats\|clear]`, `build` (`--emit-smt`), `mcp` |
-| **Native Lowering** | Emits warning-free, compilable Rust/LLVM code with proven bounds-check elision (`get_unchecked` / `get_unchecked_mut`), zero-copy `#[layout_binary]` `load_verified` readers, automatic `'a` lifetime synthesis, bump-pointer `AegisArena`, `Untrusted<T>`, real `Clock`/`Fs`/`Rng`/`Worker` OS handlers, and `catch_unwind` contained workers |
-| **Test Suite & CI** | **20 / 20** end-to-end integration tests passing in `0.2s` (including live `rustc` compilation of generated Rust) + GitHub Actions CI |
-| **Showcase Software** | `apps/aegis_stream` (20M-sample telemetry & risk engine) + 5 focused examples (`safe_math`, `weak_spec`, `consensus_sim`, `goose_fusion`, `binary_kernel`) |
+| **Toolchain Bootstrap** | Pure `std` Rust (**0 external crates**), compiles offline in ~3s |
+| **Verification Pipeline** | Full **L0 → L3** ladder live: origin inference, native trait completeness & call-arity checks, typed & negative (`!Eff`) effects, `Untrusted<T>` taint firewall, refinements, exhaustive `match`, BFS model checker, Hoare-logic loop invariants + auto-synthesizer + `decreases` termination proofs, `#[checked_overflow]` proofs, `forall` universal introduction, difference-logic + interval + offline `QF_BV`/Linear-MBA kernel (`src/kernel.rs`), pluggable `--solver z3\|cvc5\|auto` bridge, deep AST mutation auditor, built-in shrinking `proptest`, and content-addressed `.aegis_proof_cache` |
+| **CLI Commands Live** | `check` (`--manifest`, `--spec`, `--impl-only`, `--bce-lines`, `--solver`, `--no-cache`, `--json`), `audit-spec`, `proptest`, `context`, `sim`, `synth-invariant`, `cache [stats\|clear]`, `build` (`--manifest`, `--emit-smt`), `mcp` |
+| **Native Lowering** | Emits warning-free, translation-validated (`lowering_validated: true`) Rust/LLVM code + companion `Cargo.toml`, proven bounds-check elision (`get_unchecked` / `get_unchecked_mut`), zero-copy `#[layout_binary]` `load_verified` readers, automatic `'a` lifetime synthesis, bump-pointer `AegisArena`, `Untrusted<T>`, real `Clock`/`Fs`/`Rng`/`Net`/`Proc`/`Worker` OS handlers, and `Worker.race` / `spawn_contained` |
+| **Test Suite & CI** | **26 / 26** end-to-end integration tests passing in `0.25s` (including live `rustc` compilation of generated Rust) + GitHub Actions CI |
+| **Showcase Software** | `apps/aegis_stream` (20M-sample telemetry & risk engine) + 6 focused examples (`safe_math`, `weak_spec`, `consensus_sim`, `goose_fusion`, `binary_kernel`, `v04_verified_engine` + `aegis.toml`) |
 
 ---
 

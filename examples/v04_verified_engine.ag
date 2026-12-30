@@ -1,0 +1,73 @@
+// Aegis v0.4.0 Showcase: Closing Core Verification, Soundness, and Language Limitations
+// Demonstrates:
+//  1. Termination proofs (`decreases { n - i }`)
+//  2. Checked integer overflow proofs (`#[checked_overflow]`)
+//  3. First-order universal quantifiers (`forall (i in lo..hi) { ... }`)
+//  4. Native trait completeness checking (`trait` + `impl Trait for Struct`)
+//  5. Structured concurrency `Worker.race(a, b)` + real OS `Net`/`Proc` lowering
+
+struct Meter {
+    scale: i64,
+}
+
+trait Scorer {
+    fn score(x: i64) -> i64;
+}
+
+impl Scorer for Meter {
+    fn score(x: i64) -> i64 {
+        return x * 2
+    }
+}
+
+// 1. Proven termination (`decreases { n - i }`) + zero bounds checks (`#[checkfree]`)
+#[checkfree]
+#[verified_binary]
+fn verified_terminating_sum(buf: [i64]) -> i64 {
+    let n = len(buf)
+    let mut i = 0
+    let mut total = 0
+    while i < n
+        invariant { i >= 0 && i <= n }
+        decreases { n - i }
+    {
+        total = total + buf[i]
+        i = i + 1
+    }
+    return total
+}
+
+// 2. Proven overflow-free arithmetic (`#[checked_overflow]`)
+#[checked_overflow]
+#[verified]
+fn safe_fee_calc(amount: i64, bps: i64) -> i64
+    requires { amount >= 0 && amount <= 1000000 && bps >= 0 && bps <= 10000 }
+    ensures  { result >= 0 }
+{
+    let prod = amount * bps
+    return prod + amount
+}
+
+// 3. Universal quantifier proof discharged offline by Aegis Kernel (`ByForallIntro`)
+#[verified]
+fn bounded_range_valid(n: i64) -> i64
+    requires { n >= 0 }
+    ensures  { forall (k in 0..n) { k >= 0 && k < n } }
+{
+    return n
+}
+
+// 4. Structured concurrency race (`Worker.race`) in deterministic sim & Rust lowering
+fn fast_replica() -> i64 {
+    return 1
+}
+
+fn slow_replica() -> i64 {
+    return 2
+}
+
+fn race_replicas() -> bool
+    needs { Worker }
+{
+    return Worker.race(fast_replica, slow_replica)
+}

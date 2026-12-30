@@ -4,6 +4,7 @@ use crate::kernel::{
     bv_theory_entails, diff_logic_entails, verify_certificate, KernelVerdict, ProofCertificate,
     ProofObligation, ProofTerm,
 };
+use crate::smt_bridge::{try_external_smt, ExternalSmtVerdict, SolverMode};
 use crate::span::{Diagnostic, JsonValue, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,6 +44,9 @@ pub struct VerifyReport {
     pub elided_bounds_sites: BTreeSet<(String, usize, usize)>, // (fn_name, line, col)
     pub bce_sites: Vec<BceSite>,
     pub checkfree_functions: Vec<String>,
+    pub termination_proofs: usize,
+    pub overflow_checks_proved: usize,
+    pub external_smt_discharges: usize,
     pub total_axioms: usize,
     pub fn_hashes: BTreeMap<String, String>,
     pub smt2_obligations: BTreeMap<String, String>,
@@ -220,6 +224,9 @@ pub fn merge_specs_into_program(prog: &Program, spec_prog: Option<&Program>) -> 
                 if sf.checkfree {
                     f.checkfree = true;
                 }
+                if sf.checked_overflow {
+                    f.checked_overflow = true;
+                }
             }
         }
     }
@@ -227,12 +234,23 @@ pub fn merge_specs_into_program(prog: &Program, spec_prog: Option<&Program>) -> 
 }
 
 pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
+    verify_l2_l3_with_solver(prog, l0_l1, SolverMode::Builtin)
+}
+
+pub fn verify_l2_l3_with_solver(
+    prog: &Program,
+    l0_l1: &CheckSummary,
+    solver: SolverMode,
+) -> VerifyReport {
     let mut diagnostics = Vec::new();
     let mut certificates = Vec::new();
     let mut kernel_verdicts = Vec::new();
     let mut elided_bounds_sites = BTreeSet::new();
     let mut bce_sites = Vec::new();
     let mut checkfree_functions = Vec::new();
+    let mut termination_proofs = 0usize;
+    let mut overflow_checks_proved = 0usize;
+    let mut external_smt_discharges = 0usize;
     let mut total_axioms = 0usize;
     let mut fn_hashes = BTreeMap::new();
     let mut smt2_obligations = BTreeMap::new();
@@ -244,6 +262,7 @@ pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
 
             let needs_verify = f.tier >= VerifyTier::L2Contract
                 || f.checkfree
+                || f.checked_overflow
                 || !f.requires.is_empty()
                 || !f.ensures.is_empty()
                 || has_assertions_or_indexing(&f.body);
@@ -252,8 +271,11 @@ pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
                 continue;
             }
 
-            let res = verify_function(f, &l0_l1.refinements, &hash);
+            let res = verify_function(f, &l0_l1.refinements, &hash, solver);
             total_axioms += res.axioms_used;
+            termination_proofs += res.termination_proofs;
+            overflow_checks_proved += res.overflow_checks_proved;
+            external_smt_discharges += res.external_smt_discharges;
             let fn_had_errors = !res.diagnostics.is_empty();
             diagnostics.extend(res.diagnostics);
             for site in res.elided_sites {
@@ -295,6 +317,9 @@ pub fn verify_l2_l3(prog: &Program, l0_l1: &CheckSummary) -> VerifyReport {
         elided_bounds_sites,
         bce_sites,
         checkfree_functions,
+        termination_proofs,
+        overflow_checks_proved,
+        external_smt_discharges,
         total_axioms,
         fn_hashes,
         smt2_obligations,
@@ -396,6 +421,9 @@ struct SymPath {
 enum SafetyCheck {
     Assert(Expr, Span),
     LoopInvariant { expr: Expr, stage: &'static str, span: Span },
+    TerminationNonNeg { expr: Expr, span: Span },
+    TerminationDecreases { before: Expr, after: Expr, span: Span },
+    Overflow { expr: Expr, op_label: &'static str, span: Span },
     Bounds { base: Expr, index: Expr, span: Span },
     DivByZero { divisor: Expr, span: Span },
 }
@@ -405,6 +433,9 @@ struct FnVerifyResult {
     certificate: Option<ProofCertificate>,
     elided_sites: Vec<(usize, usize)>,
     bce_sites: Vec<BceSite>,
+    termination_proofs: usize,
+    overflow_checks_proved: usize,
+    external_smt_discharges: usize,
     axioms_used: usize,
     smt2: String,
 }
@@ -413,12 +444,16 @@ fn verify_function(
     f: &Function,
     refinements: &BTreeMap<String, TypeAlias>,
     semantic_hash: &str,
+    solver: SolverMode,
 ) -> FnVerifyResult {
     let mut diags = Vec::new();
     let mut obligations = Vec::new();
     let mut elided_sites = Vec::new();
     let mut bce_sites = Vec::new();
     let mut seen_bce: BTreeSet<(usize, usize, String)> = BTreeSet::new();
+    let mut termination_proofs = 0usize;
+    let mut overflow_checks_proved = 0usize;
+    let mut external_smt_discharges = 0usize;
 
     // Base preconditions from `requires` + parameter refinements + u64 non-negativity
     let mut base_assumptions = f.requires.clone();
@@ -463,7 +498,7 @@ fn verify_function(
         axioms: 0,
     };
 
-    let paths = sym_exec_block(&f.body, vec![init_path]);
+    let paths = sym_exec_block(&f.body, vec![init_path], f.checked_overflow);
     let mut axioms_used = 0usize;
     let mut ob_counter = 0usize;
     let mut all_proved = true;
@@ -544,6 +579,126 @@ fn verify_function(
                                 ),
                             )
                             .with_fn(&f.name);
+                            if let Some(c) = ce {
+                                d = d.with_counterexample(c);
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+                SafetyCheck::TerminationNonNeg { expr, span } => {
+                    ob_counter += 1;
+                    let ob_id = format!("{}::term_nonneg#{}", f.name, ob_counter);
+                    let goal = make_bin(BinOp::Ge, expr.clone(), make_int(0, *span), *span);
+                    smt2_lines.push(render_smt2_obligation(&ob_id, check_conds, &goal));
+                    match prove_goal_with_solver(check_conds, &goal, &f.params, solver) {
+                        Some((term, used_ext)) => {
+                            if used_ext {
+                                external_smt_discharges += 1;
+                            }
+                            obligations.push(ProofObligation {
+                                id: ob_id,
+                                assumptions: check_conds.clone(),
+                                goal,
+                                term,
+                            });
+                        }
+                        None => {
+                            all_proved = false;
+                            let ce = find_counterexample(&f.params, check_conds, &goal);
+                            let mut d = Diagnostic::error(
+                                "E_TERMINATION_FAILED",
+                                f.tier.as_str(),
+                                *span,
+                                format!(
+                                    "loop `decreases {{ {} }}` could not be proven non-negative (>= 0) on iteration entry",
+                                    expr.pretty()
+                                ),
+                            )
+                            .with_fn(&f.name)
+                            .with_hint("ensure the loop invariant and condition bound the termination measure >= 0");
+                            if let Some(c) = ce {
+                                d = d.with_counterexample(c);
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+                SafetyCheck::TerminationDecreases { before, after, span } => {
+                    ob_counter += 1;
+                    let ob_id = format!("{}::term_dec#{}", f.name, ob_counter);
+                    let goal = make_bin(BinOp::Lt, after.clone(), before.clone(), *span);
+                    smt2_lines.push(render_smt2_obligation(&ob_id, check_conds, &goal));
+                    match prove_goal_with_solver(check_conds, &goal, &f.params, solver) {
+                        Some((term, used_ext)) => {
+                            if used_ext {
+                                external_smt_discharges += 1;
+                            }
+                            termination_proofs += 1;
+                            obligations.push(ProofObligation {
+                                id: ob_id,
+                                assumptions: check_conds.clone(),
+                                goal,
+                                term,
+                            });
+                        }
+                        None => {
+                            all_proved = false;
+                            let ce = find_counterexample(&f.params, check_conds, &goal);
+                            let mut d = Diagnostic::error(
+                                "E_TERMINATION_FAILED",
+                                f.tier.as_str(),
+                                *span,
+                                format!(
+                                    "loop termination measure did not strictly decrease: could not prove `{} < {}`",
+                                    after.pretty(),
+                                    before.pretty()
+                                ),
+                            )
+                            .with_fn(&f.name)
+                            .with_hint("ensure every loop path strictly decreases the `decreases { ... }` expression");
+                            if let Some(c) = ce {
+                                d = d.with_counterexample(c);
+                            }
+                            diags.push(d);
+                        }
+                    }
+                }
+                SafetyCheck::Overflow { expr, op_label, span } => {
+                    ob_counter += 1;
+                    let ob_id = format!("{}::overflow#{}", f.name, ob_counter);
+                    let ge_min = make_bin(BinOp::Ge, expr.clone(), make_int(i64::MIN, *span), *span);
+                    let le_max = make_bin(BinOp::Le, expr.clone(), make_int(i64::MAX, *span), *span);
+                    let goal = make_bin(BinOp::And, ge_min, le_max, *span);
+                    smt2_lines.push(render_smt2_obligation(&ob_id, check_conds, &goal));
+                    match prove_goal_with_solver(check_conds, &goal, &f.params, solver) {
+                        Some((term, used_ext)) => {
+                            if used_ext {
+                                external_smt_discharges += 1;
+                            }
+                            overflow_checks_proved += 1;
+                            obligations.push(ProofObligation {
+                                id: ob_id,
+                                assumptions: check_conds.clone(),
+                                goal,
+                                term,
+                            });
+                        }
+                        None => {
+                            all_proved = false;
+                            let ce = find_counterexample(&f.params, check_conds, &goal);
+                            let mut d = Diagnostic::error(
+                                "E_OVERFLOW_UNPROVEN",
+                                "checked_overflow",
+                                *span,
+                                format!(
+                                    "#[checked_overflow] arithmetic `{}` ({}) may overflow i64 bounds",
+                                    expr.pretty(),
+                                    op_label
+                                ),
+                            )
+                            .with_fn(&f.name)
+                            .with_hint("bound operands via `requires`/refinements or use explicit wrapping operators `+%`, `-%`, `*%`");
                             if let Some(c) = ce {
                                 d = d.with_counterexample(c);
                             }
@@ -726,8 +881,11 @@ fn verify_function(
                 let ob_id = format!("{}::ensures#{}[path{}]", f.name, ei + 1, pi);
                 smt2_lines.push(render_smt2_obligation(&ob_id, &path.conds, &goal));
 
-                match prove_goal(&path.conds, &goal) {
-                    Some(term) => {
+                match prove_goal_with_solver(&path.conds, &goal, &f.params, solver) {
+                    Some((term, used_ext)) => {
+                        if used_ext {
+                            external_smt_discharges += 1;
+                        }
                         obligations.push(ProofObligation {
                             id: ob_id,
                             assumptions: path.conds.clone(),
@@ -778,12 +936,15 @@ fn verify_function(
         certificate,
         elided_sites,
         bce_sites,
+        termination_proofs,
+        overflow_checks_proved,
+        external_smt_discharges,
         axioms_used,
         smt2: smt2_lines.join("\n"),
     }
 }
 
-fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
+fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>, checked_overflow: bool) -> Vec<SymPath> {
     for stmt in stmts {
         let mut next_paths = Vec::new();
         for mut path in paths {
@@ -794,13 +955,13 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
             match stmt {
                 Stmt::Let { name, value, .. } => {
                     let sym_val = substitute_expr(value, &path.env);
-                    collect_expr_checks(&sym_val, &path.conds, &mut path.checks);
+                    collect_expr_checks(&sym_val, &path.conds, checked_overflow, &mut path.checks);
                     path.env.insert(name.clone(), sym_val);
                     next_paths.push(path);
                 }
                 Stmt::Assign { target, value, .. } => {
                     let sym_val = substitute_expr(value, &path.env);
-                    collect_expr_checks(&sym_val, &path.conds, &mut path.checks);
+                    collect_expr_checks(&sym_val, &path.conds, checked_overflow, &mut path.checks);
                     path.env.insert(target.clone(), sym_val);
                     next_paths.push(path);
                 }
@@ -812,8 +973,8 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                 } => {
                     let sym_idx = substitute_expr(index, &path.env);
                     let sym_val = substitute_expr(value, &path.env);
-                    collect_expr_checks(&sym_idx, &path.conds, &mut path.checks);
-                    collect_expr_checks(&sym_val, &path.conds, &mut path.checks);
+                    collect_expr_checks(&sym_idx, &path.conds, checked_overflow, &mut path.checks);
+                    collect_expr_checks(&sym_val, &path.conds, checked_overflow, &mut path.checks);
                     path.checks.push((
                         path.conds.clone(),
                         SafetyCheck::Bounds {
@@ -830,9 +991,9 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                     ..
                 } => {
                     let sym_scr = substitute_expr(scrutinee, &path.env);
-                    collect_expr_checks(&sym_scr, &path.conds, &mut path.checks);
+                    collect_expr_checks(&sym_scr, &path.conds, checked_overflow, &mut path.checks);
                     for arm in arms {
-                        let arm_out = sym_exec_block(&arm.body, vec![path.clone()]);
+                        let arm_out = sym_exec_block(&arm.body, vec![path.clone()], checked_overflow);
                         next_paths.extend(arm_out);
                     }
                 }
@@ -852,7 +1013,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                 Stmt::Return { value, .. } => {
                     if let Some(v) = value {
                         let sym_v = substitute_expr(v, &path.env);
-                        collect_expr_checks(&sym_v, &path.conds, &mut path.checks);
+                        collect_expr_checks(&sym_v, &path.conds, checked_overflow, &mut path.checks);
                         path.ret = Some(sym_v);
                     }
                     next_paths.push(path);
@@ -864,11 +1025,11 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                     ..
                 } => {
                     let sym_cond = substitute_expr(cond, &path.env);
-                    collect_expr_checks(&sym_cond, &path.conds, &mut path.checks);
+                    collect_expr_checks(&sym_cond, &path.conds, checked_overflow, &mut path.checks);
 
                     let mut then_path = path.clone();
                     then_path.conds.push(sym_cond.clone());
-                    let then_out = sym_exec_block(then_body, vec![then_path]);
+                    let then_out = sym_exec_block(then_body, vec![then_path], checked_overflow);
 
                     let mut else_path = path;
                     else_path.conds.push(Expr {
@@ -878,7 +1039,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                         },
                         span: cond.span,
                     });
-                    let else_out = sym_exec_block(else_body, vec![else_path]);
+                    let else_out = sym_exec_block(else_body, vec![else_path], checked_overflow);
 
                     next_paths.extend(then_out);
                     next_paths.extend(else_out);
@@ -886,6 +1047,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                 Stmt::While {
                     cond,
                     invariant,
+                    decreases,
                     body,
                     span,
                 } => {
@@ -927,6 +1089,7 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
 
                     let loop_cond = substitute_expr(cond, &loop_env);
                     let loop_inv = eff_inv.map(|inv| substitute_expr(inv, &loop_env));
+                    let dec_before = decreases.as_ref().map(|d| substitute_expr(d, &loop_env));
 
                     // 3) Arbitrary iteration body check under [base_conds, invariant, cond]
                     let mut body_conds = base_conds.clone();
@@ -934,6 +1097,18 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                         body_conds.push(inv.clone());
                     }
                     body_conds.push(loop_cond.clone());
+
+                    // Termination non-negativity check on iteration entry (`decreases >= 0`)
+                    if let Some(ref db) = dec_before {
+                        path.checks.push((
+                            body_conds.clone(),
+                            SafetyCheck::TerminationNonNeg {
+                                expr: db.clone(),
+                                span: *span,
+                            },
+                        ));
+                    }
+
                     let body_path = SymPath {
                         conds: body_conds,
                         env: loop_env.clone(),
@@ -941,11 +1116,11 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                         checks: Vec::new(),
                         axioms: path.axioms,
                     };
-                    let body_done = sym_exec_block(body, vec![body_path]);
+                    let body_done = sym_exec_block(body, vec![body_path], checked_overflow);
                     for bp in body_done {
                         path.axioms = path.axioms.max(bp.axioms);
                         path.checks.extend(bp.checks);
-                        // 4) Inductive step: prove invariant still holds after body executes
+                        // 4) Inductive step: prove invariant still holds & `decreases` strictly shrinks!
                         if bp.ret.is_none() {
                             if let Some(inv) = eff_inv {
                                 let step_inv = substitute_expr(inv, &bp.env);
@@ -954,6 +1129,18 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                                     SafetyCheck::LoopInvariant {
                                         expr: step_inv,
                                         stage: "inductive_step",
+                                        span: *span,
+                                    },
+                                ));
+                            }
+                            if let (Some(dec_expr), Some(db)) = (decreases.as_ref(), &dec_before)
+                            {
+                                let dec_after = substitute_expr(dec_expr, &bp.env);
+                                path.checks.push((
+                                    bp.conds.clone(),
+                                    SafetyCheck::TerminationDecreases {
+                                        before: db.clone(),
+                                        after: dec_after,
                                         span: *span,
                                     },
                                 ));
@@ -978,12 +1165,12 @@ fn sym_exec_block(stmts: &[Stmt], mut paths: Vec<SymPath>) -> Vec<SymPath> {
                     next_paths.push(path);
                 }
                 Stmt::Arena { body, .. } => {
-                    let out = sym_exec_block(body, vec![path]);
+                    let out = sym_exec_block(body, vec![path], checked_overflow);
                     next_paths.extend(out);
                 }
                 Stmt::ExprStmt { expr, .. } => {
                     let sym_e = substitute_expr(expr, &path.env);
-                    collect_expr_checks(&sym_e, &path.conds, &mut path.checks);
+                    collect_expr_checks(&sym_e, &path.conds, checked_overflow, &mut path.checks);
                     // Trailing expression acts as implicit return value if last in block
                     path.ret = Some(sym_e);
                     next_paths.push(path);
@@ -1047,15 +1234,16 @@ fn expr_mentions_any(e: &Expr, vars: &BTreeSet<String>) -> bool {
 fn collect_expr_checks(
     expr: &Expr,
     conds: &[Expr],
+    checked_overflow: bool,
     checks: &mut Vec<(Vec<Expr>, SafetyCheck)>,
 ) {
     match &expr.kind {
         ExprKind::BitSlice { base, .. } => {
-            collect_expr_checks(base, conds, checks);
+            collect_expr_checks(base, conds, checked_overflow, checks);
         }
         ExprKind::Index { base, index } => {
-            collect_expr_checks(base, conds, checks);
-            collect_expr_checks(index, conds, checks);
+            collect_expr_checks(base, conds, checked_overflow, checks);
+            collect_expr_checks(index, conds, checked_overflow, checks);
             checks.push((
                 conds.to_vec(),
                 SafetyCheck::Bounds {
@@ -1066,8 +1254,8 @@ fn collect_expr_checks(
             ));
         }
         ExprKind::Binary { op, left, right } => {
-            collect_expr_checks(left, conds, checks);
-            collect_expr_checks(right, conds, checks);
+            collect_expr_checks(left, conds, checked_overflow, checks);
+            collect_expr_checks(right, conds, checked_overflow, checks);
             if matches!(op, BinOp::Div | BinOp::Mod) {
                 checks.push((
                     conds.to_vec(),
@@ -1077,26 +1265,58 @@ fn collect_expr_checks(
                     },
                 ));
             }
+            if checked_overflow && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+                checks.push((
+                    conds.to_vec(),
+                    SafetyCheck::Overflow {
+                        expr: expr.clone(),
+                        op_label: op.as_str(),
+                        span: expr.span,
+                    },
+                ));
+            }
         }
         ExprKind::Unary { expr: inner, .. } | ExprKind::View(inner) | ExprKind::Old(inner) => {
-            collect_expr_checks(inner, conds, checks);
+            collect_expr_checks(inner, conds, checked_overflow, checks);
         }
         ExprKind::IfExpr {
             cond,
             then_expr,
             else_expr,
         } => {
-            collect_expr_checks(cond, conds, checks);
-            collect_expr_checks(then_expr, conds, checks);
-            collect_expr_checks(else_expr, conds, checks);
+            collect_expr_checks(cond, conds, checked_overflow, checks);
+            collect_expr_checks(then_expr, conds, checked_overflow, checks);
+            collect_expr_checks(else_expr, conds, checked_overflow, checks);
         }
         ExprKind::Call { args, .. } => {
             for a in args {
-                collect_expr_checks(&a.expr, conds, checks);
+                collect_expr_checks(&a.expr, conds, checked_overflow, checks);
             }
         }
         _ => {}
     }
+}
+
+/// Try built-in zero-dep proof kernel first; optionally fall back to external Z3/CVC5 if configured.
+pub fn prove_goal_with_solver(
+    assumptions: &[Expr],
+    goal: &Expr,
+    params: &[Param],
+    solver: SolverMode,
+) -> Option<(ProofTerm, bool)> {
+    if let Some(term) = prove_goal(assumptions, goal) {
+        return Some((term, false));
+    }
+    if solver != SolverMode::Builtin {
+        let a_smt: Vec<String> = assumptions.iter().map(expr_to_smt2).collect();
+        let g_smt = expr_to_smt2(goal);
+        if let ExternalSmtVerdict::Proved { solver: sname } =
+            try_external_smt(solver, params, &a_smt, &g_smt)
+        {
+            return Some((ProofTerm::ByExternalSmt(sname), true));
+        }
+    }
+    None
 }
 
 /// Construct a kernel-verifiable `ProofTerm` for `assumptions |- goal`.
@@ -1106,6 +1326,14 @@ pub fn prove_goal(assumptions: &[Expr], goal: &Expr) -> Option<ProofTerm> {
     }
     match &goal.kind {
         ExprKind::BoolLit(true) => return Some(ProofTerm::ByReflOrConst),
+        ExprKind::Forall { var, lo, hi, body } => {
+            let mut ext = assumptions.to_vec();
+            let v = make_var(var, goal.span);
+            ext.push(make_bin(BinOp::Le, (**lo).clone(), v.clone(), goal.span));
+            ext.push(make_bin(BinOp::Lt, v, (**hi).clone(), goal.span));
+            let sub = prove_goal(&ext, body)?;
+            return Some(ProofTerm::ByForallIntro(Box::new(sub)));
+        }
         ExprKind::Binary {
             op: BinOp::And,
             left,
@@ -1200,7 +1428,7 @@ pub fn synthesize_invariants_for_program(prog: &Program) -> Vec<(String, usize, 
                     Stmt::Let { name, value, .. } => {
                         env.insert(name.clone(), value.clone());
                     }
-                    Stmt::While { cond, invariant, body, span } => {
+                    Stmt::While { cond, invariant, body, span, .. } => {
                         if let Some(inv) = invariant {
                             out.push((f.name.clone(), span.line, inv.pretty()));
                         } else if let Some(syn) = synth_loop_invariant(cond, body, &env, *span) {
@@ -1466,6 +1694,19 @@ fn substitute_expr(e: &Expr, env: &BTreeMap<String, Expr>) -> Expr {
             },
             span: e.span,
         },
+        ExprKind::Forall { var, lo, hi, body } => {
+            let mut inner_env = env.clone();
+            inner_env.remove(var);
+            Expr {
+                kind: ExprKind::Forall {
+                    var: var.clone(),
+                    lo: Box::new(substitute_expr(lo, env)),
+                    hi: Box::new(substitute_expr(hi, env)),
+                    body: Box::new(substitute_expr(body, &inner_env)),
+                },
+                span: e.span,
+            }
+        }
         _ => e.clone(),
     }
 }
@@ -1501,6 +1742,19 @@ fn substitute_postcondition(
             },
             span: e.span,
         },
+        ExprKind::Forall { var, lo, hi, body } => {
+            let mut inner_env = post_env.clone();
+            inner_env.remove(var);
+            Expr {
+                kind: ExprKind::Forall {
+                    var: var.clone(),
+                    lo: Box::new(substitute_postcondition(lo, post_env, params)),
+                    hi: Box::new(substitute_postcondition(hi, post_env, params)),
+                    body: Box::new(substitute_postcondition(body, &inner_env, params)),
+                },
+                span: e.span,
+            }
+        }
         _ => e.clone(),
     }
 }
@@ -1557,7 +1811,7 @@ fn expr_to_smt2(e: &Expr) -> String {
     match &e.kind {
         ExprKind::IntLit(n) => {
             if *n < 0 {
-                format!("(- {})", -n)
+                format!("(- {})", (*n as i128).abs())
             } else {
                 n.to_string()
             }
@@ -1602,6 +1856,15 @@ fn expr_to_smt2(e: &Expr) -> String {
                 BinOp::Implies => format!("(=> {} {})", l, r),
             }
         }
+        ExprKind::Forall { var, lo, hi, body } => format!(
+            "(forall (({} Int)) (=> (and (<= {} {}) (< {} {})) {}))",
+            var,
+            expr_to_smt2(lo),
+            var,
+            var,
+            expr_to_smt2(hi),
+            expr_to_smt2(body)
+        ),
         _ => "true".into(),
     }
 }

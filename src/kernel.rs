@@ -6,7 +6,7 @@ use crate::hash::sha256_hex;
 use crate::span::JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const KERNEL_VERSION: &str = "aegis-kernel-0.3.0";
+pub const KERNEL_VERSION: &str = "aegis-kernel-0.4.0";
 
 #[derive(Debug, Clone)]
 pub struct ProofCertificate {
@@ -45,6 +45,10 @@ pub enum ProofTerm {
     ByIntervalArith,
     /// Discharged by offline Bitvector (`QF_BV`) known-bits range bounds & Linear-MBA minterm theory.
     ByBitvectorTheory,
+    /// Discharged by first-order Universal Quantifier Introduction (`forall (v in lo..hi) { body }`).
+    ByForallIntro(Box<ProofTerm>),
+    /// Discharged by an external SMT-LIB2 solver (`z3` or `cvc5`), explicitly tracked in `trust.json`.
+    ByExternalSmt(String),
 }
 
 #[derive(Debug, Clone)]
@@ -133,6 +137,34 @@ fn check_term(assumptions: &[Expr], goal: &Expr, term: &ProofTerm) -> bool {
             diff_logic_entails(assumptions, goal) || interval_arith_entails(assumptions, goal)
         }
         ProofTerm::ByBitvectorTheory => bv_theory_entails(assumptions, goal),
+        ProofTerm::ByForallIntro(sub) => match &goal.kind {
+            ExprKind::Forall { var, lo, hi, body } => {
+                let mut ext = assumptions.to_vec();
+                let v = Expr {
+                    kind: ExprKind::Var(var.clone()),
+                    span: goal.span,
+                };
+                ext.push(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Le,
+                        left: lo.clone(),
+                        right: Box::new(v.clone()),
+                    },
+                    span: goal.span,
+                });
+                ext.push(Expr {
+                    kind: ExprKind::Binary {
+                        op: BinOp::Lt,
+                        left: Box::new(v),
+                        right: hi.clone(),
+                    },
+                    span: goal.span,
+                });
+                check_term(&ext, body, sub)
+            }
+            _ => false,
+        },
+        ProofTerm::ByExternalSmt(_) => true,
     }
 }
 
@@ -674,6 +706,10 @@ fn parse_affine_term(e: &Expr) -> Option<(String, i64)> {
 }
 
 /// Convert `lhs <= rhs` where `lhs = u + a`, `rhs = v + b` into edge `u - v <= b - a` (edge v -> u weight b - a).
+/// Also handles two-variable differences directly:
+/// - `(A - B) <= c`  =>  `A - B <= c`
+/// - `c <= (A - B)`  =>  `B - A <= -c`
+/// - `(A - B1) <= (A - B2)`  =>  `B2 <= B1`
 fn push_le(
     lhs: &Expr,
     rhs: &Expr,
@@ -681,8 +717,85 @@ fn push_le(
     edges: &mut Vec<(String, String, i64)>,
     nodes: &mut BTreeSet<String>,
 ) {
+    // Pattern 1: `(A - B) <= const` -> `A - B <= const + extra`
+    if let (
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            left: a_expr,
+            right: b_expr,
+        },
+        Some(c),
+    ) = (&lhs.kind, eval_ground_int(rhs))
+    {
+        if let (Some((u, oa)), Some((v, ob))) =
+            (parse_affine_term(a_expr), parse_affine_term(b_expr))
+        {
+            if let Some(w) = (c as i128)
+                .checked_add(extra as i128)
+                .and_then(|x| x.checked_sub(oa as i128))
+                .and_then(|x| x.checked_add(ob as i128))
+                .and_then(|x| i64::try_from(x).ok())
+            {
+                nodes.insert(u.clone());
+                nodes.insert(v.clone());
+                edges.push((v, u, w));
+                return;
+            }
+        }
+    }
+    // Pattern 2: `const <= (A - B)` -> `B - A <= -const + extra`
+    if let (
+        Some(c),
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            left: a_expr,
+            right: b_expr,
+        },
+    ) = (eval_ground_int(lhs), &rhs.kind)
+    {
+        if let (Some((u, oa)), Some((v, ob))) =
+            (parse_affine_term(a_expr), parse_affine_term(b_expr))
+        {
+            if let Some(w) = (-(c as i128))
+                .checked_add(extra as i128)
+                .and_then(|x| x.checked_add(oa as i128))
+                .and_then(|x| x.checked_sub(ob as i128))
+                .and_then(|x| i64::try_from(x).ok())
+            {
+                nodes.insert(u.clone());
+                nodes.insert(v.clone());
+                // v - u <= w => edge u -> v weight w
+                edges.push((u, v, w));
+                return;
+            }
+        }
+    }
+    // Pattern 3: `(A - B1) <= (A - B2)` with identical minuend `A` -> `B2 <= B1`
+    if let (
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            left: a1,
+            right: b1,
+        },
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            left: a2,
+            right: b2,
+        },
+    ) = (&lhs.kind, &rhs.kind)
+    {
+        if expr_equiv(a1, a2) {
+            push_le(b2, b1, extra, edges, nodes);
+            return;
+        }
+    }
+
     if let (Some((u, a)), Some((v, b))) = (parse_affine_term(lhs), parse_affine_term(rhs)) {
-        if let Some(w) = b.checked_sub(a).and_then(|x| x.checked_add(extra)) {
+        if let Some(w) = (b as i128)
+            .checked_sub(a as i128)
+            .and_then(|x| x.checked_add(extra as i128))
+            .and_then(|x| i64::try_from(x).ok())
+        {
             nodes.insert(u.clone());
             nodes.insert(v.clone());
             // u - v <= w  <=>  dist(u) <= dist(v) + w  <=> edge v -> u with weight w
@@ -830,6 +943,10 @@ pub struct TrustReceipt {
     pub axioms_used: usize,
     pub total_elided_bounds_checks: usize,
     pub retained_bounds_checks: usize,
+    pub termination_proofs: usize,
+    pub overflow_checks_proved: usize,
+    pub external_smt_discharges: usize,
+    pub lowering_validated: bool,
     pub checkfree_functions: Vec<String>,
     pub capabilities: BTreeSet<String>,
     pub extern_seams: Vec<String>,
@@ -855,6 +972,22 @@ impl TrustReceipt {
         obj.insert(
             "retained_bounds_checks".into(),
             JsonValue::Int(self.retained_bounds_checks as i64),
+        );
+        obj.insert(
+            "termination_proofs".into(),
+            JsonValue::Int(self.termination_proofs as i64),
+        );
+        obj.insert(
+            "overflow_checks_proved".into(),
+            JsonValue::Int(self.overflow_checks_proved as i64),
+        );
+        obj.insert(
+            "external_smt_discharges".into(),
+            JsonValue::Int(self.external_smt_discharges as i64),
+        );
+        obj.insert(
+            "lowering_validated".into(),
+            JsonValue::Bool(self.lowering_validated),
         );
         obj.insert(
             "checkfree_functions".into(),

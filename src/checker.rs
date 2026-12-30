@@ -31,22 +31,65 @@ pub fn check_l0_l1(prog: &Program) -> CheckSummary {
     let mut diagnostics = Vec::new();
     let mut refinements = BTreeMap::new();
     let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut traits: BTreeMap<String, &TraitDef> = BTreeMap::new();
     let mut fn_effects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut fn_sigs: BTreeMap<String, (Vec<Param>, TypeExpr)> = BTreeMap::new();
     let mut extern_seams = Vec::new();
+    let mut seen_defs: BTreeMap<String, Span> = BTreeMap::new();
 
     for item in &prog.items {
         match item {
             Item::TypeAlias(ta) => {
                 refinements.insert(ta.name.clone(), ta.clone());
             }
+            Item::StructDef(sd) => {
+                if let Some(prev) = seen_defs.insert(format!("type::{}", sd.name), sd.span) {
+                    diagnostics.push(Diagnostic::error(
+                        "E_DUPLICATE_DEF",
+                        "L0",
+                        sd.span,
+                        format!(
+                            "duplicate struct definition '{}' (previously defined at {}:{})",
+                            sd.name, prev.line, prev.col
+                        ),
+                    ));
+                }
+            }
             Item::EnumDef(ed) => {
+                if let Some(prev) = seen_defs.insert(format!("type::{}", ed.name), ed.span) {
+                    diagnostics.push(Diagnostic::error(
+                        "E_DUPLICATE_DEF",
+                        "L0",
+                        ed.span,
+                        format!(
+                            "duplicate enum definition '{}' (previously defined at {}:{})",
+                            ed.name, prev.line, prev.col
+                        ),
+                    ));
+                }
                 enums.insert(
                     ed.name.clone(),
                     ed.variants.iter().map(|v| v.name.clone()).collect(),
                 );
             }
+            Item::TraitDef(td) => {
+                traits.insert(td.name.clone(), td);
+            }
             Item::Function(f) => {
+                if let Some(prev) = seen_defs.insert(format!("fn::{}", f.name), f.span) {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "E_DUPLICATE_DEF",
+                            "L0",
+                            f.span,
+                            format!(
+                                "duplicate function definition '{}' (previously defined at {}:{})",
+                                f.name, prev.line, prev.col
+                            ),
+                        )
+                        .with_fn(&f.name),
+                    );
+                }
                 fn_effects.insert(f.name.clone(), f.effects.clone());
                 fn_sigs.insert(f.name.clone(), (f.params.clone(), f.ret_ty.clone()));
             }
@@ -67,6 +110,73 @@ pub fn check_l0_l1(prog: &Program) -> CheckSummary {
                 });
             }
             _ => {}
+        }
+    }
+
+    // Native Trait Implementation Completeness & Signature Checking (before rustc!)
+    for item in &prog.items {
+        if let Item::ImplBlock(ib) = item {
+            if let Some(ref tr_name) = ib.trait_name {
+                let Some(tdef) = traits.get(tr_name) else {
+                    diagnostics.push(Diagnostic::error(
+                        "E_UNKNOWN_TRAIT",
+                        "L0",
+                        ib.span,
+                        format!(
+                            "cannot implement unknown trait '{}' for '{}'",
+                            tr_name, ib.target_type
+                        ),
+                    ));
+                    continue;
+                };
+                let mut impl_methods: BTreeMap<&str, &Function> = BTreeMap::new();
+                for m in &ib.methods {
+                    impl_methods.insert(m.name.as_str(), m);
+                }
+                for req in &tdef.methods {
+                    match impl_methods.get(req.name.as_str()) {
+                        None => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "E_TRAIT_MISSING_METHOD",
+                                    "L0",
+                                    ib.span,
+                                    format!(
+                                        "impl {} for {} is missing required trait method '{}'",
+                                        tr_name, ib.target_type, req.name
+                                    ),
+                                )
+                                .with_hint(format!(
+                                    "implement `fn {}(...) -> {}` inside `impl {} for {}`",
+                                    req.name, req.ret_ty, tr_name, ib.target_type
+                                )),
+                            );
+                        }
+                        Some(m) => {
+                            if m.params.len() != req.params.len() || m.ret_ty != req.ret_ty {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        "E_TRAIT_SIG_MISMATCH",
+                                        "L0",
+                                        m.span,
+                                        format!(
+                                            "method '{}' in `impl {} for {}` has signature ({} params -> {}), expected ({} params -> {})",
+                                            m.name,
+                                            tr_name,
+                                            ib.target_type,
+                                            m.params.len(),
+                                            m.ret_ty,
+                                            req.params.len(),
+                                            req.ret_ty
+                                        ),
+                                    )
+                                    .with_fn(&m.name),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -465,12 +575,16 @@ fn check_block(
             Stmt::While {
                 cond,
                 invariant,
+                decreases,
                 body,
                 ..
             } => {
                 check_expr(f, cond, env, fn_effects, fn_sigs, refinements, diags);
                 if let Some(inv) = invariant {
                     check_expr(f, inv, env, fn_effects, fn_sigs, refinements, diags);
+                }
+                if let Some(dec) = decreases {
+                    check_expr(f, dec, env, fn_effects, fn_sigs, refinements, diags);
                 }
                 let mut loop_env = env.clone();
                 check_block(f, body, &mut loop_env, arena_depth, fn_effects, fn_sigs, refinements, enums, diags);
@@ -755,7 +869,7 @@ fn check_expr(
                     );
                 }
                 // Goose-inspired share-nothing worker isolation: no `view` references may cross worker boundary
-                if effect == "Worker" && op == "spawn_contained" && idx >= 1 {
+                if effect == "Worker" && (op == "spawn_contained" || op == "race") && idx >= 1 {
                     let is_shared_view = matches!(a.kind, ExprKind::View(_))
                         || match &a.kind {
                             ExprKind::Var(vname) => env
@@ -820,7 +934,31 @@ fn check_expr(
                 );
             }
         }
+        ExprKind::Forall { lo, hi, body, .. } => {
+            check_expr(f, lo, env, fn_effects, fn_sigs, refinements, diags);
+            check_expr(f, hi, env, fn_effects, fn_sigs, refinements, diags);
+            check_expr(f, body, env, fn_effects, fn_sigs, refinements, diags);
+        }
         ExprKind::Call { callee, args } => {
+            // Native call arity check for known functions/externs
+            if let Some((params, _)) = fn_sigs.get(callee) {
+                if args.len() != params.len() {
+                    diags.push(
+                        Diagnostic::error(
+                            "E_CALL_ARITY",
+                            "L0",
+                            expr.span,
+                            format!(
+                                "call to '{}' passed {} argument(s), expected {}",
+                                callee,
+                                args.len(),
+                                params.len()
+                            ),
+                        )
+                        .with_fn(&f.name),
+                    );
+                }
+            }
             // Collect argument origins & check call-site move/mut modes
             let mut arg_origins = BTreeSet::new();
             for (idx, arg) in args.iter().enumerate() {

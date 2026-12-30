@@ -202,5 +202,115 @@ fn generate_mutants(f: &Function) -> Vec<(String, Function)> {
         }
     }
 
+    // 4. Deep AST-level semantic mutations (relational boundaries, arithmetic ops, logical ops)
+    collect_ast_mutants(f, &mut out, 8);
+
+    out
+}
+
+fn collect_ast_mutants(f: &Function, out: &mut Vec<(String, Function)>, max_extra: usize) {
+    let mut added = 0usize;
+    for (si, stmt) in f.body.iter().enumerate() {
+        if added >= max_extra {
+            break;
+        }
+        match stmt {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => {
+                for (label, mcond) in mutate_expr_shallow(cond) {
+                    if added >= max_extra {
+                        break;
+                    }
+                    let mut m = f.clone();
+                    m.body[si] = Stmt::If {
+                        cond: mcond,
+                        then_body: then_body.clone(),
+                        else_body: else_body.clone(),
+                        span: *span,
+                    };
+                    out.push((format!("ast_if_cond({})", label), m));
+                    added += 1;
+                }
+            }
+            Stmt::Return {
+                value: Some(v),
+                span,
+            } => {
+                for (label, mv) in mutate_expr_shallow(v) {
+                    if added >= max_extra {
+                        break;
+                    }
+                    let mut m = f.clone();
+                    m.body[si] = Stmt::Return {
+                        value: Some(mv),
+                        span: *span,
+                    };
+                    out.push((format!("ast_return({})", label), m));
+                    added += 1;
+                }
+            }
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                for (label, mv) in mutate_expr_shallow(value) {
+                    if added >= max_extra {
+                        break;
+                    }
+                    let mut m = f.clone();
+                    m.body[si] = Stmt::Let {
+                        mutable: *mutable,
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        value: mv,
+                        span: *span,
+                    };
+                    out.push((format!("ast_let_{}({})", name, label), m));
+                    added += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mutate_expr_shallow(e: &Expr) -> Vec<(String, Expr)> {
+    let mut out = Vec::new();
+    if let ExprKind::Binary { op, left, right } = &e.kind {
+        let flipped = match op {
+            BinOp::Lt => Some(("<_to_>=", BinOp::Ge)),
+            BinOp::Le => Some(("<=_to_>", BinOp::Gt)),
+            BinOp::Gt => Some((">_to_<=", BinOp::Le)),
+            BinOp::Ge => Some((">=_to_<", BinOp::Lt)),
+            BinOp::Eq => Some(("==_to_!=", BinOp::Ne)),
+            BinOp::Ne => Some(("!=_to_==", BinOp::Eq)),
+            BinOp::Add => Some(("+_to_-", BinOp::Sub)),
+            BinOp::Sub => Some(("-_to_+", BinOp::Add)),
+            BinOp::Mul => Some(("*_to_+", BinOp::Add)),
+            BinOp::And => Some(("&&_to_||", BinOp::Or)),
+            BinOp::Or => Some(("||_to_&&", BinOp::And)),
+            _ => None,
+        };
+        if let Some((lbl, new_op)) = flipped {
+            out.push((
+                lbl.to_string(),
+                Expr {
+                    kind: ExprKind::Binary {
+                        op: new_op,
+                        left: left.clone(),
+                        right: right.clone(),
+                    },
+                    span: e.span,
+                },
+            ));
+        }
+    }
     out
 }

@@ -1,9 +1,12 @@
 use aegis::cache::ProofCache;
+use aegis::manifest::AegisManifest;
 use aegis::mcp::run_mcp_stdio;
+use aegis::proptest::ProptestConfig;
 use aegis::sim::SimConfig;
+use aegis::smt_bridge::SolverMode;
 use aegis::{
-    run_audit_source, run_build_file, run_check_file, run_context_source, run_sim_source,
-    run_synth_invariants_source,
+    run_audit_source, run_build_file, run_check_file_with_solver, run_context_source,
+    run_proptest_source, run_sim_source, run_synth_invariants_source,
 };
 use std::env;
 use std::fs;
@@ -20,6 +23,7 @@ fn main() {
     match args[1].as_str() {
         "check" => cmd_check(&args[2..]),
         "audit-spec" => cmd_audit(&args[2..]),
+        "proptest" => cmd_proptest(&args[2..]),
         "context" => cmd_context(&args[2..]),
         "sim" => cmd_sim(&args[2..]),
         "synth-invariant" => cmd_synth_invariant(&args[2..]),
@@ -39,15 +43,16 @@ fn main() {
 }
 
 fn print_usage() {
-    eprintln!("Aegis AI-Native Verified Systems Compiler (v0.3.0)");
+    eprintln!("Aegis AI-Native Verified Systems Compiler (v0.4.0)");
     eprintln!("Usage:");
-    eprintln!("  aegis check <file.ag> [--spec <file.spec.ag>] [--impl-only] [--bce-lines] [--no-cache] [--json]");
+    eprintln!("  aegis check <file.ag|--manifest aegis.toml> [--spec <file.spec.ag>] [--impl-only] [--bce-lines] [--solver builtin|auto|z3|cvc5] [--no-cache] [--json]");
     eprintln!("  aegis audit-spec <file.ag> [--json]");
+    eprintln!("  aegis proptest <file.ag> [--fn <name>] [--cases N] [--json]");
     eprintln!("  aegis context <file.ag> --fn <name> [--json]");
     eprintln!("  aegis sim <file.ag> --fn <name> [--seeds N] [--seed 0xHEX] [--fault-drop P] [--json]");
     eprintln!("  aegis synth-invariant <file.ag> [--json]");
     eprintln!("  aegis cache [stats|clear] [--json]");
-    eprintln!("  aegis build <file.ag> --out <dir> [--spec <file.spec.ag>] [--impl-only] [--emit-smt] [--no-cache]");
+    eprintln!("  aegis build <file.ag|--manifest aegis.toml> --out <dir> [--spec <file.spec.ag>] [--impl-only] [--emit-smt] [--no-cache]");
     eprintln!("  aegis mcp");
 }
 
@@ -63,18 +68,37 @@ fn cmd_check(args: &[String]) {
         print_usage();
         process::exit(1);
     }
-    let file = &args[0];
-    let mut spec_file: Option<String> = None;
+    let mut entry_path: Option<std::path::PathBuf> = None;
+    let mut spec_file: Option<std::path::PathBuf> = None;
     let mut impl_only = false;
     let mut bce_lines = false;
     let mut no_cache = false;
     let mut json_mode = false;
+    let mut solver = SolverMode::Builtin;
 
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--manifest" if i + 1 < args.len() => {
+                let m = AegisManifest::load(Path::new(&args[i + 1])).unwrap_or_else(|e| {
+                    eprintln!("manifest error: {}", e);
+                    process::exit(1);
+                });
+                entry_path = Some(m.entry);
+                spec_file = m.spec;
+                impl_only = m.impl_only;
+                solver = m.solver;
+                i += 2;
+            }
             "--spec" if i + 1 < args.len() => {
-                spec_file = Some(args[i + 1].clone());
+                spec_file = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--solver" if i + 1 < args.len() => {
+                solver = SolverMode::parse(&args[i + 1]).unwrap_or_else(|| {
+                    eprintln!("unknown solver '{}' (expected builtin, auto, z3, cvc5)", args[i + 1]);
+                    process::exit(1);
+                });
                 i += 2;
             }
             "--impl-only" => {
@@ -93,21 +117,30 @@ fn cmd_check(args: &[String]) {
                 json_mode = true;
                 i += 1;
             }
+            other if !other.starts_with("--") && entry_path.is_none() => {
+                entry_path = Some(std::path::PathBuf::from(other));
+                i += 1;
+            }
             _ => i += 1,
         }
     }
 
+    let entry = entry_path.unwrap_or_else(|| {
+        print_usage();
+        process::exit(1);
+    });
     let default_cache = ProofCache::default_path();
     let cache_opt = if no_cache {
         None
     } else {
         Some(default_cache.as_path())
     };
-    let outcome = run_check_file(
-        Path::new(file),
-        spec_file.as_deref().map(Path::new),
+    let outcome = run_check_file_with_solver(
+        &entry,
+        spec_file.as_deref(),
         impl_only,
         cache_opt,
+        solver,
     );
 
     if json_mode {
@@ -135,13 +168,16 @@ fn cmd_check(args: &[String]) {
         if outcome.ok {
             if let Some(r) = &outcome.receipt {
                 println!(
-                    "PASS: verified {} function certificate(s), {} bounds check(s) elided ({} retained), {} checkfree fn(s), {} model(s) proved, {} axiom(s)",
+                    "PASS: verified {} fn cert(s), {} bounds elided ({} retained), {} termination proof(s), {} overflow proof(s), {} checkfree fn(s), {} model(s), {} axiom(s), lowering_validated={}",
                     r.kernel_verdicts.len(),
                     r.total_elided_bounds_checks,
                     r.retained_bounds_checks,
+                    r.termination_proofs,
+                    r.overflow_checks_proved,
                     r.checkfree_functions.len(),
                     r.models_proved.len(),
-                    r.axioms_used
+                    r.axioms_used,
+                    r.lowering_validated
                 );
             }
         }
@@ -149,6 +185,68 @@ fn cmd_check(args: &[String]) {
 
     if !outcome.ok {
         process::exit(1);
+    }
+}
+
+fn cmd_proptest(args: &[String]) {
+    if args.is_empty() {
+        print_usage();
+        process::exit(1);
+    }
+    let file = &args[0];
+    let mut fn_filter: Option<String> = None;
+    let mut cfg = ProptestConfig::default();
+    let mut json_mode = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--fn" if i + 1 < args.len() => {
+                fn_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--cases" if i + 1 < args.len() => {
+                cfg.cases = args[i + 1].parse().unwrap_or(200);
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let src = read_text(file);
+    match run_proptest_source(&src, fn_filter.as_deref(), &cfg) {
+        Ok(results) => {
+            let any_fail = results.iter().any(|r| !r.passed);
+            if json_mode {
+                let arr = aegis::span::JsonValue::Arr(results.iter().map(|r| r.to_json()).collect());
+                println!("{}", arr.to_string_pretty());
+            } else {
+                for r in &results {
+                    if r.passed {
+                        println!("PROPTEST PASS: {} ({} cases)", r.fn_name, r.cases_run);
+                    } else {
+                        println!(
+                            "PROPTEST FAIL: {} (shrunk in {} step(s)): {}",
+                            r.fn_name,
+                            r.shrink_steps,
+                            r.failure_reason.as_deref().unwrap_or("")
+                        );
+                        if let Some(fi) = &r.failing_inputs {
+                            println!("  minimal counterexample: {:?}", fi);
+                        }
+                    }
+                }
+            }
+            if any_fail {
+                process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("proptest error: {}", e);
+            process::exit(1);
+        }
     }
 }
 
@@ -307,22 +405,34 @@ fn cmd_build(args: &[String]) {
         print_usage();
         process::exit(1);
     }
-    let file = &args[0];
+    let mut entry_path: Option<std::path::PathBuf> = None;
+    let mut manifest_opt: Option<AegisManifest> = None;
     let mut out_dir = "target/aegis_out".to_string();
-    let mut spec_file: Option<String> = None;
+    let mut spec_file: Option<std::path::PathBuf> = None;
     let mut impl_only = false;
     let mut emit_smt = false;
     let mut no_cache = false;
 
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--manifest" if i + 1 < args.len() => {
+                let m = AegisManifest::load(Path::new(&args[i + 1])).unwrap_or_else(|e| {
+                    eprintln!("manifest error: {}", e);
+                    process::exit(1);
+                });
+                entry_path = Some(m.entry.clone());
+                spec_file = m.spec.clone();
+                impl_only = m.impl_only;
+                manifest_opt = Some(m);
+                i += 2;
+            }
             "--out" if i + 1 < args.len() => {
                 out_dir = args[i + 1].clone();
                 i += 2;
             }
             "--spec" if i + 1 < args.len() => {
-                spec_file = Some(args[i + 1].clone());
+                spec_file = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--impl-only" => {
@@ -337,10 +447,18 @@ fn cmd_build(args: &[String]) {
                 no_cache = true;
                 i += 1;
             }
+            other if !other.starts_with("--") && entry_path.is_none() => {
+                entry_path = Some(std::path::PathBuf::from(other));
+                i += 1;
+            }
             _ => i += 1,
         }
     }
 
+    let file = entry_path.unwrap_or_else(|| {
+        print_usage();
+        process::exit(1);
+    });
     let default_cache = ProofCache::default_path();
     let cache_opt = if no_cache {
         None
@@ -348,12 +466,7 @@ fn cmd_build(args: &[String]) {
         Some(default_cache.as_path())
     };
 
-    match run_build_file(
-        Path::new(file),
-        spec_file.as_deref().map(Path::new),
-        impl_only,
-        cache_opt,
-    ) {
+    match run_build_file(&file, spec_file.as_deref(), impl_only, cache_opt) {
         Ok((rust_code, receipt, smt2_map)) => {
             fs::create_dir_all(&out_dir).expect("create output dir");
             let rs_path = Path::new(&out_dir).join("generated.rs");
@@ -361,6 +474,10 @@ fn cmd_build(args: &[String]) {
             fs::write(&rs_path, rust_code).expect("write generated.rs");
             fs::write(&receipt_path, receipt.to_json().to_string_pretty())
                 .expect("write trust.json");
+            if let Some(m) = manifest_opt {
+                let cargo_path = Path::new(&out_dir).join("Cargo.toml");
+                fs::write(cargo_path, m.emit_cargo_toml()).expect("write Cargo.toml");
+            }
             if emit_smt {
                 for (fname, smt) in smt2_map {
                     let p = Path::new(&out_dir).join(format!("{}.smt2", fname));
@@ -368,10 +485,13 @@ fn cmd_build(args: &[String]) {
                 }
             }
             println!(
-                "BUILD OK: emitted {} and {} ({} elided bounds checks)",
+                "BUILD OK: emitted {} and {} ({} elided bounds, {} termination proofs, {} overflow proofs, lowering_validated={})",
                 rs_path.display(),
                 receipt_path.display(),
-                receipt.total_elided_bounds_checks
+                receipt.total_elided_bounds_checks,
+                receipt.termination_proofs,
+                receipt.overflow_checks_proved,
+                receipt.lowering_validated
             );
         }
         Err(outcome) => {

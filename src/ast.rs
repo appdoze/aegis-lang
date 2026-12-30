@@ -166,6 +166,7 @@ impl fmt::Display for TypeExpr {
 pub struct Function {
     pub tier: VerifyTier,
     pub checkfree: bool,
+    pub checked_overflow: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<Param>,
@@ -184,6 +185,7 @@ pub struct Function {
 pub struct SpecFn {
     pub tier: VerifyTier,
     pub checkfree: bool,
+    pub checked_overflow: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: TypeExpr,
@@ -258,6 +260,7 @@ pub enum Stmt {
     While {
         cond: Expr,
         invariant: Option<Expr>,
+        decreases: Option<Expr>,
         body: Vec<Stmt>,
         span: Span,
     },
@@ -423,6 +426,12 @@ pub enum ExprKind {
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
+    Forall {
+        var: String,
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        body: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,6 +457,9 @@ impl Expr {
             }
             ExprKind::Index { base, index } => format!("{}[{}]", base.pretty(), index.pretty()),
             ExprKind::BitSlice { base, hi, lo } => format!("{}[{}..{}]", base.pretty(), hi, lo),
+            ExprKind::Forall { var, lo, hi, body } => {
+                format!("forall ({} in {}..{}) {{ {} }}", var, lo.pretty(), hi.pretty(), body.pretty())
+            }
             ExprKind::EnumVariant { enum_name, variant, args } => {
                 if args.is_empty() {
                     format!("{}::{}", enum_name, variant)

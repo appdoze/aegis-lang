@@ -7,9 +7,12 @@ pub mod context;
 pub mod hash;
 pub mod kernel;
 pub mod lexer;
+pub mod manifest;
 pub mod mcp;
 pub mod parser;
+pub mod proptest;
 pub mod sim;
+pub mod smt_bridge;
 pub mod span;
 pub mod verifier;
 
@@ -17,16 +20,18 @@ use crate::ast::{Item, Program};
 use crate::auditor::{audit_specs, SpecAuditResult};
 use crate::cache::ProofCache;
 use crate::checker::check_l0_l1;
-use crate::codegen::emit_rust;
+use crate::codegen::{emit_rust, validate_lowering};
 use crate::context::{build_context_slice, ContextSlice};
 use crate::hash::sha256_hex;
 use crate::kernel::TrustReceipt;
 use crate::parser::parse_program;
+use crate::proptest::{run_proptests, ProptestConfig, ProptestResult};
 use crate::sim::{run_simulation, SimConfig, SimOutcome};
+use crate::smt_bridge::SolverMode;
 use crate::span::{Diagnostic, JsonValue, Severity, Span};
 use crate::verifier::{
-    enforce_spec_lock, merge_specs_into_program, synthesize_invariants_for_program, verify_l2_l3,
-    VerifyReport,
+    enforce_spec_lock, merge_specs_into_program, synthesize_invariants_for_program,
+    verify_l2_l3_with_solver, VerifyReport,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -125,6 +130,24 @@ pub fn run_check_program(
     spec_src_for_hash: Option<&str>,
     impl_only: bool,
 ) -> FullCheckOutcome {
+    run_check_program_with_solver(
+        prog,
+        src_for_hash,
+        spec_prog,
+        spec_src_for_hash,
+        impl_only,
+        SolverMode::Builtin,
+    )
+}
+
+pub fn run_check_program_with_solver(
+    prog: &Program,
+    src_for_hash: &str,
+    spec_prog: Option<&Program>,
+    spec_src_for_hash: Option<&str>,
+    impl_only: bool,
+    solver: SolverMode,
+) -> FullCheckOutcome {
     let mut all_diags = Vec::new();
     if let Some(sp) = spec_prog {
         all_diags.extend(enforce_spec_lock(prog, sp, impl_only));
@@ -134,10 +157,12 @@ pub fn run_check_program(
     let l0_l1 = check_l0_l1(&merged);
     all_diags.extend(l0_l1.diagnostics.clone());
 
-    let vrep = verify_l2_l3(&merged, &l0_l1);
+    let vrep = verify_l2_l3_with_solver(&merged, &l0_l1, solver);
     all_diags.extend(vrep.diagnostics.clone());
 
     let has_errors = all_diags.iter().any(|d| d.severity == Severity::Error);
+    let emitted = emit_rust(&merged, &vrep);
+    let lowering_ok = validate_lowering(&emitted, &vrep).is_ok();
 
     let mut caps = BTreeSet::new();
     for effs in l0_l1.fn_effects.values() {
@@ -160,10 +185,14 @@ pub fn run_check_program(
         program_hash: sha256_hex(src_for_hash.as_bytes()),
         spec_hash: spec_src_for_hash.map(|s| sha256_hex(s.as_bytes())),
         impl_only_locked: impl_only && spec_prog.is_some(),
-        all_verified: !has_errors,
+        all_verified: !has_errors && lowering_ok,
         axioms_used: vrep.total_axioms,
         total_elided_bounds_checks: vrep.elided_bounds_sites.len(),
         retained_bounds_checks: retained_bounds,
+        termination_proofs: vrep.termination_proofs,
+        overflow_checks_proved: vrep.overflow_checks_proved,
+        external_smt_discharges: vrep.external_smt_discharges,
+        lowering_validated: lowering_ok,
         checkfree_functions: vrep.checkfree_functions.clone(),
         capabilities: caps,
         extern_seams,
@@ -262,6 +291,103 @@ pub fn run_check_file(
         }
     }
     outcome
+}
+
+pub fn run_check_source_with_solver(
+    src: &str,
+    spec_src: Option<&str>,
+    impl_only: bool,
+    solver: SolverMode,
+) -> FullCheckOutcome {
+    let prog = match parse_program(src) {
+        Ok(p) => p,
+        Err(d) => {
+            return FullCheckOutcome {
+                ok: false,
+                diagnostics: vec![d],
+                receipt: None,
+                verify_report: None,
+            }
+        }
+    };
+
+    let spec_prog = match spec_src {
+        Some(ss) => match parse_program(ss) {
+            Ok(sp) => Some(sp),
+            Err(d) => {
+                return FullCheckOutcome {
+                    ok: false,
+                    diagnostics: vec![d],
+                    receipt: None,
+                    verify_report: None,
+                }
+            }
+        },
+        None => None,
+    };
+
+    run_check_program_with_solver(&prog, src, spec_prog.as_ref(), spec_src, impl_only, solver)
+}
+
+pub fn run_check_file_with_solver(
+    entry_path: &Path,
+    spec_path: Option<&Path>,
+    impl_only: bool,
+    cache_path: Option<&Path>,
+    solver: SolverMode,
+) -> FullCheckOutcome {
+    let (prog, combined_src) = match load_program_with_imports(entry_path) {
+        Ok(res) => res,
+        Err(d) => {
+            return FullCheckOutcome {
+                ok: false,
+                diagnostics: vec![d],
+                receipt: None,
+                verify_report: None,
+            }
+        }
+    };
+    let (spec_prog, spec_src) = match spec_path {
+        Some(sp) => match load_program_with_imports(sp) {
+            Ok((p, s)) => (Some(p), Some(s)),
+            Err(d) => {
+                return FullCheckOutcome {
+                    ok: false,
+                    diagnostics: vec![d],
+                    receipt: None,
+                    verify_report: None,
+                }
+            }
+        },
+        None => (None, None),
+    };
+    let outcome = run_check_program_with_solver(
+        &prog,
+        &combined_src,
+        spec_prog.as_ref(),
+        spec_src.as_deref(),
+        impl_only,
+        solver,
+    );
+    if outcome.ok {
+        if let (Some(cp), Some(vrep)) = (cache_path, &outcome.verify_report) {
+            let mut cache = ProofCache::load(cp);
+            for (cert, verdict) in vrep.certificates.iter().zip(vrep.kernel_verdicts.iter()) {
+                cache.store(&cert.semantic_hash, verdict);
+            }
+            let _ = cache.save(cp);
+        }
+    }
+    outcome
+}
+
+pub fn run_proptest_source(
+    src: &str,
+    fn_filter: Option<&str>,
+    cfg: &ProptestConfig,
+) -> Result<Vec<ProptestResult>, String> {
+    let prog = parse_program(src).map_err(|d| d.to_string())?;
+    run_proptests(&prog, fn_filter, cfg)
 }
 
 pub fn run_audit_source(src: &str) -> Result<(Vec<SpecAuditResult>, Vec<Diagnostic>), Diagnostic> {

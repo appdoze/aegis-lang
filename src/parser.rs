@@ -85,8 +85,12 @@ impl Parser {
             TokenKind::Enum => self.parse_enum(attrs.packed_enum).map(Item::EnumDef),
             TokenKind::Trait => self.parse_trait().map(Item::TraitDef),
             TokenKind::Impl => self.parse_impl().map(Item::ImplBlock),
-            TokenKind::Fn => self.parse_fn(attrs.tier, attrs.checkfree).map(Item::Function),
-            TokenKind::Spec => self.parse_spec_fn(attrs.tier, attrs.checkfree).map(Item::SpecFn),
+            TokenKind::Fn => self
+                .parse_fn(attrs.tier, attrs.checkfree, attrs.checked_overflow)
+                .map(Item::Function),
+            TokenKind::Spec => self
+                .parse_spec_fn(attrs.tier, attrs.checkfree, attrs.checked_overflow)
+                .map(Item::SpecFn),
             TokenKind::Extern => self.parse_extern_fn().map(Item::ExternFn),
             TokenKind::Model => self.parse_model().map(Item::ModelCheck),
             _ => Err(Diagnostic::error(
@@ -123,6 +127,12 @@ impl Parser {
                         attrs.tier = VerifyTier::L2Contract;
                     }
                 }
+                ("checked_overflow", _) => {
+                    attrs.checked_overflow = true;
+                    if attrs.tier < VerifyTier::L2Contract {
+                        attrs.tier = VerifyTier::L2Contract;
+                    }
+                }
                 ("layout_binary", _) | ("layout", Some("binary")) => attrs.layout_binary = true,
                 ("packed_enum", _) => attrs.packed_enum = true,
                 (other, _) => {
@@ -131,7 +141,7 @@ impl Parser {
                         "parse",
                         span,
                         format!(
-                            "unknown attribute '#[{}]' (expected safe, tested, proptest, contract, verified, verified_binary, checkfree, layout_binary, packed_enum)",
+                            "unknown attribute '#[{}]' (expected safe, tested, proptest, contract, verified, verified_binary, checkfree, checked_overflow, layout_binary, packed_enum)",
                             other
                         ),
                     ));
@@ -299,7 +309,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let ma = self.parse_attributes()?;
-            methods.push(self.parse_fn(ma.tier, ma.checkfree)?);
+            methods.push(self.parse_fn(ma.tier, ma.checkfree, ma.checked_overflow)?);
         }
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(ImplBlock {
@@ -310,7 +320,12 @@ impl Parser {
         })
     }
 
-    fn parse_fn(&mut self, mut tier: VerifyTier, checkfree: bool) -> Result<Function, Diagnostic> {
+    fn parse_fn(
+        &mut self,
+        mut tier: VerifyTier,
+        checkfree: bool,
+        checked_overflow: bool,
+    ) -> Result<Function, Diagnostic> {
         let kw = self.expect(&TokenKind::Fn, "'fn'")?;
         let (name, _) = self.expect_ident("function name")?;
         let type_params = self.parse_type_params()?;
@@ -329,6 +344,7 @@ impl Parser {
         Ok(Function {
             tier,
             checkfree,
+            checked_overflow,
             name,
             type_params,
             params,
@@ -344,7 +360,12 @@ impl Parser {
         })
     }
 
-    fn parse_spec_fn(&mut self, mut tier: VerifyTier, checkfree: bool) -> Result<SpecFn, Diagnostic> {
+    fn parse_spec_fn(
+        &mut self,
+        mut tier: VerifyTier,
+        checkfree: bool,
+        checked_overflow: bool,
+    ) -> Result<SpecFn, Diagnostic> {
         let kw = self.expect(&TokenKind::Spec, "'spec'")?;
         self.expect(&TokenKind::Fn, "'fn'")?;
         let (name, _) = self.expect_ident("spec function name")?;
@@ -363,6 +384,7 @@ impl Parser {
         Ok(SpecFn {
             tier,
             checkfree,
+            checked_overflow,
             name,
             params,
             ret_ty,
@@ -728,18 +750,26 @@ impl Parser {
             TokenKind::While => {
                 self.bump();
                 let cond = self.parse_expr()?;
-                let invariant = if self.eat(&TokenKind::Invariant) {
-                    self.expect(&TokenKind::LBrace, "'{'")?;
-                    let inv = self.parse_expr()?;
-                    self.expect(&TokenKind::RBrace, "'}'")?;
-                    Some(inv)
-                } else {
-                    None
-                };
+                let mut invariant = None;
+                let mut decreases = None;
+                loop {
+                    if self.eat(&TokenKind::Invariant) {
+                        self.expect(&TokenKind::LBrace, "'{'")?;
+                        invariant = Some(self.parse_expr()?);
+                        self.expect(&TokenKind::RBrace, "'}'")?;
+                    } else if self.eat(&TokenKind::Decreases) {
+                        self.expect(&TokenKind::LBrace, "'{'")?;
+                        decreases = Some(self.parse_expr()?);
+                        self.expect(&TokenKind::RBrace, "'}'")?;
+                    } else {
+                        break;
+                    }
+                }
                 let body = self.parse_block()?;
                 Ok(Stmt::While {
                     cond,
                     invariant,
+                    decreases,
                     body,
                     span,
                 })
@@ -1241,6 +1271,28 @@ impl Parser {
                     span: tok.span,
                 })
             }
+            TokenKind::Forall => {
+                self.bump();
+                self.expect(&TokenKind::LParen, "'(' after forall")?;
+                let (var, _) = self.expect_ident("quantified variable")?;
+                self.expect(&TokenKind::In, "'in' in forall")?;
+                let lo = self.parse_expr()?;
+                self.expect(&TokenKind::DotDot, "'..' in forall range")?;
+                let hi = self.parse_expr()?;
+                self.expect(&TokenKind::RParen, "')'")?;
+                self.expect(&TokenKind::LBrace, "'{'")?;
+                let body = self.parse_expr()?;
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                Ok(Expr {
+                    kind: ExprKind::Forall {
+                        var,
+                        lo: Box::new(lo),
+                        hi: Box::new(hi),
+                        body: Box::new(body),
+                    },
+                    span: tok.span,
+                })
+            }
             TokenKind::LParen => {
                 self.bump();
                 let e = self.parse_expr()?;
@@ -1375,6 +1427,7 @@ impl Parser {
 struct ParsedAttrs {
     tier: VerifyTier,
     checkfree: bool,
+    checked_overflow: bool,
     layout_binary: bool,
     packed_enum: bool,
 }
@@ -1384,6 +1437,7 @@ impl Default for ParsedAttrs {
         Self {
             tier: VerifyTier::L0Safe,
             checkfree: false,
+            checked_overflow: false,
             layout_binary: false,
             packed_enum: false,
         }

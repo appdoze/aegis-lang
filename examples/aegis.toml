@@ -1,0 +1,10 @@
+# Aegis v0.4.0 Multi-Package Manifest Example
+[package]
+name = "v04_verified_engine"
+version = "0.4.0"
+entry = "v04_verified_engine.ag"
+impl_only = false
+solver = "auto"
+
+[rust_deps]
+# Any Rust crates bridged via `extern "rust"` seams are emitted into generated Cargo.toml

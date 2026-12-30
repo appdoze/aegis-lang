@@ -714,3 +714,228 @@ fn caller(a: i64, b: i64) -> i64
         synth_resp
     );
 }
+
+#[test]
+fn test_v04_termination_proofs_pass_and_reject_non_decreasing_loop() {
+    let good = r#"
+#[checkfree]
+#[verified]
+fn sum_term(buf: [i64]) -> i64 {
+    let n = len(buf)
+    let mut i = 0
+    let mut s = 0
+    while i < n invariant { i >= 0 && i <= n } decreases { n - i } {
+        s = s + buf[i]
+        i = i + 1
+    }
+    return s
+}
+"#;
+    let out = run_check_source(good, None, false);
+    assert!(out.ok, "valid termination proof failed: {:?}", out.diagnostics);
+    let r = out.receipt.unwrap();
+    assert_eq!(r.termination_proofs, 1);
+
+    // Non-decreasing loop (i does not advance -> n - i does not shrink!) MUST fail
+    let infinite = r#"
+#[verified]
+fn bad_term(n: i64) -> i64 requires { n >= 0 } {
+    let mut i = 0
+    while i < n invariant { i >= 0 && i <= n } decreases { n - i } {
+        i = i
+    }
+    return i
+}
+"#;
+    let out2 = run_check_source(infinite, None, false);
+    assert!(!out2.ok);
+    assert!(
+        out2.diagnostics.iter().any(|d| d.code == "E_TERMINATION_FAILED"),
+        "expected E_TERMINATION_FAILED, got {:?}",
+        out2.diagnostics
+    );
+}
+
+#[test]
+fn test_v04_checked_overflow_proves_bounded_and_rejects_unbounded() {
+    let safe = r#"
+#[checked_overflow]
+#[verified]
+fn bounded_mul_add(a: i64, b: i64) -> i64
+    requires { a >= 0 && a <= 100000 && b >= 0 && b <= 100000 }
+    ensures  { result >= 0 }
+{
+    return a * b + a
+}
+"#;
+    let out = run_check_source(safe, None, false);
+    assert!(out.ok, "bounded checked_overflow failed: {:?}", out.diagnostics);
+    assert!(out.receipt.unwrap().overflow_checks_proved >= 2);
+
+    // Unbounded multiplication MUST fail with E_OVERFLOW_UNPROVEN
+    let unsafe_mul = r#"
+#[checked_overflow]
+fn unbounded_mul(a: i64, b: i64) -> i64 {
+    return a * b
+}
+"#;
+    let out2 = run_check_source(unsafe_mul, None, false);
+    assert!(!out2.ok);
+    assert!(
+        out2.diagnostics.iter().any(|d| d.code == "E_OVERFLOW_UNPROVEN"),
+        "expected E_OVERFLOW_UNPROVEN, got {:?}",
+        out2.diagnostics
+    );
+
+    // Explicit wrapping operator `*%` is exempt from overflow check
+    let wrapping_ok = r#"
+#[checked_overflow]
+fn wrap_mul(a: i64, b: i64) -> i64 {
+    return a *% b
+}
+"#;
+    let out3 = run_check_source(wrapping_ok, None, false);
+    assert!(out3.ok, "explicit wrapping op should pass: {:?}", out3.diagnostics);
+}
+
+#[test]
+fn test_v04_forall_quantifier_kernel_and_smt2_export() {
+    let src = r#"
+#[verified]
+fn check_range(n: i64) -> i64
+    requires { n >= 0 }
+    ensures  { forall (k in 0..n) { k >= 0 && k < n } }
+{
+    return n
+}
+"#;
+    let (rust_code, receipt, smt2) = run_build_source(src, None, false).expect("forall build");
+    assert!(receipt.all_verified);
+    assert!(receipt.lowering_validated);
+    assert!(rust_code.contains("pub fn check_range"));
+    assert!(smt2.get("check_range").unwrap().contains("(forall ((k Int))"));
+}
+
+#[test]
+fn test_v04_native_trait_completeness_arity_and_duplicate_def_checks() {
+    let missing_method = r#"
+struct Boxed { v: i64 }
+trait Hashable {
+    fn hash(x: i64) -> i64;
+    fn tag() -> i64;
+}
+impl Hashable for Boxed {
+    fn hash(x: i64) -> i64 { return x }
+}
+"#;
+    let out = run_check_source(missing_method, None, false);
+    assert!(!out.ok);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code == "E_TRAIT_MISSING_METHOD"),
+        "expected E_TRAIT_MISSING_METHOD, got {:?}",
+        out.diagnostics
+    );
+
+    let bad_arity = r#"
+fn add2(a: i64, b: i64) -> i64 { return a + b }
+fn caller() -> i64 { return add2(1) }
+"#;
+    let out2 = run_check_source(bad_arity, None, false);
+    assert!(!out2.ok);
+    assert!(
+        out2.diagnostics.iter().any(|d| d.code == "E_CALL_ARITY"),
+        "expected E_CALL_ARITY, got {:?}",
+        out2.diagnostics
+    );
+
+    let dup_fn = r#"
+fn f() -> i64 { return 1 }
+fn f() -> i64 { return 2 }
+"#;
+    let out3 = run_check_source(dup_fn, None, false);
+    assert!(!out3.ok);
+    assert!(out3.diagnostics.iter().any(|d| d.code == "E_DUPLICATE_DEF"));
+}
+
+#[test]
+fn test_v04_shrinking_proptest_passes_valid_and_shrinks_buggy_nonlinear() {
+    let src = r#"
+fn square_nonneg(x: i64) -> i64
+    ensures { result >= 0 }
+{
+    return x * x
+}
+
+fn buggy_nonlinear(x: i64) -> i64
+    requires { x >= 0 }
+    ensures  { result <= 20 }
+{
+    return x * x
+}
+"#;
+    let cfg = aegis::proptest::ProptestConfig {
+        cases: 150,
+        seed: 0xAE61_5400,
+    };
+    let res = aegis::run_proptest_source(src, None, &cfg).expect("proptest");
+    let sq = res.iter().find(|r| r.fn_name == "square_nonneg").unwrap();
+    assert!(sq.passed, "square_nonneg should pass proptest");
+
+    let buggy = res.iter().find(|r| r.fn_name == "buggy_nonlinear").unwrap();
+    assert!(!buggy.passed, "buggy_nonlinear should fail proptest");
+    // Minimal failing x >= 0 with x*x > 20 is x == 5!
+    let ce = buggy.failing_inputs.as_ref().unwrap();
+    assert_eq!(ce.get("x").map(|s| s.as_str()), Some("5"), "expected shrunk minimal x=5, got {:?}", ce);
+}
+
+#[test]
+fn test_v04_manifest_cargo_gen_net_proc_lowering_and_worker_race() {
+    let manifest_raw = r#"
+[package]
+name = "demo_pkg"
+version = "0.4.0"
+entry = "v04_verified_engine.ag"
+impl_only = false
+solver = "auto"
+
+[rust_deps]
+serde = "1.0"
+"#;
+    let m = aegis::manifest::AegisManifest::parse(manifest_raw, std::path::Path::new("examples"))
+        .expect("parse manifest");
+    assert_eq!(m.name, "demo_pkg");
+    let cargo_toml = m.emit_cargo_toml();
+    assert!(cargo_toml.contains("serde = \"1.0\""));
+
+    // Verify full v04 showcase + deterministic Worker.race + MCP aegis_proptest
+    let src = include_str!("../examples/v04_verified_engine.ag");
+    let out = run_check_source(src, None, false);
+    assert!(out.ok, "v04_verified_engine failed: {:?}", out.diagnostics);
+    let r = out.receipt.unwrap();
+    assert!(r.lowering_validated);
+    assert_eq!(r.termination_proofs, 1);
+    assert!(r.overflow_checks_proved >= 2);
+    assert_eq!(r.total_elided_bounds_checks, 1);
+
+    let sim_res = run_sim_source(src, "race_replicas", &SimConfig::default()).expect("sim race");
+    assert!(sim_res.passed);
+    assert!(sim_res.trace.iter().any(|t| t.contains("Worker.race -> winner=")));
+
+    // Real Net + Proc OS lowering compiles cleanly
+    let os_src = r#"
+fn ping_and_exec() -> i64 needs { Net, Proc } {
+    let ok = Net.tcp_connect("127.0.0.1:80")
+    if ok { return Proc.exec("echo") }
+    return 0
+}
+"#;
+    let (rs, os_receipt, _) = run_build_source(os_src, None, false).expect("os build");
+    assert!(os_receipt.lowering_validated);
+    assert!(rs.contains("std::net::TcpStream::connect"));
+    assert!(rs.contains("std::process::Command::new"));
+
+    // MCP exposes aegis_proptest
+    let mcp_list = handle_mcp_request(r#"{"jsonrpc":"2.0","id":20,"method":"tools/list"}"#)
+        .to_string_compact();
+    assert!(mcp_list.contains("aegis_proptest"));
+}
